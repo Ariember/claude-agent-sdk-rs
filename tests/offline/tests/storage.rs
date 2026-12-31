@@ -111,7 +111,27 @@ impl ExternalSessionStore for BrokenStore {
 }
 
 #[tokio::test]
-async fn mirror_failure_and_timeout_are_reported_instead_of_a_successful_result() {
+async fn query_delivers_mirror_diagnostics_flushed_at_eof_after_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = fixture(
+        dir.path(),
+        "mirror-at-exit",
+        Arc::new(BrokenStore { stalled: false }),
+    )
+    .session_mirror_options(SessionMirrorOptions::new().retry_backoff([Duration::ZERO]))
+    .build();
+    let mut stream = query("test", options).await.unwrap();
+    assert!(stream.next().await.unwrap().unwrap().is_result());
+    let Message::System(event) = stream.next().await.unwrap().unwrap() else {
+        panic!("missing final mirror diagnostic");
+    };
+    assert_eq!(event.subtype, "mirror_error");
+    assert_eq!(event.extra["attempts"], 3);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn strict_mirror_failure_and_timeout_are_reported_instead_of_a_successful_result() {
     let dir = tempfile::tempdir().unwrap();
     for stalled in [false, true] {
         let options = fixture(dir.path(), "mirror", Arc::new(BrokenStore { stalled }))
@@ -122,7 +142,15 @@ async fn mirror_failure_and_timeout_are_reported_instead_of_a_successful_result(
             .err()
             .unwrap();
         assert!(matches!(err, Error::SessionStore { operation: "load" }));
-        let mut stream = query("test", options.build()).await.unwrap();
+        let mut stream = query(
+            "test",
+            options
+                .session_mirror_mode(SessionMirrorMode::Strict)
+                .session_mirror_flush_mode(SessionMirrorFlushMode::Eager)
+                .build(),
+        )
+        .await
+        .unwrap();
         let err = stream.next().await.unwrap().unwrap_err();
         assert!(!format!("{err:?} {err}").contains("private"));
         if stalled {
@@ -267,9 +295,15 @@ async fn mirror_coalesces_queued_frames_into_true_append_batch() {
     let store = Arc::new(BatchTrackingStore::new());
     let key = SessionKey::new(root, ID).unwrap();
 
-    let mut stream = query("test", fixture(root, "mirror", store.clone()).build())
-        .await
-        .unwrap();
+    let mut stream = query(
+        "test",
+        fixture(root, "mirror", store.clone())
+            .session_mirror_mode(SessionMirrorMode::Strict)
+            .session_mirror_flush_mode(SessionMirrorFlushMode::Eager)
+            .build(),
+    )
+    .await
+    .unwrap();
     let first = stream.next().await.unwrap().unwrap();
     assert!(matches!(first, Message::Result(ref m) if m.session_id == ID));
     assert!(stream.next().await.is_none());
@@ -1007,13 +1041,12 @@ impl ExternalSessionStore for CountingFailingStore {
 }
 
 #[tokio::test]
-async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_non_idempotent_or_timeout()
- {
+async fn default_mirror_retries_per_key_except_on_timeout_and_delivers_result_after_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
     // Non-timeout failure on batched frames containing UUID-less tags:
-    // must NOT retry, must invoke callback + emit mirror_error, and must still yield Result.
+    // retry each key independently, report the final failures and still yield Result.
     let failing = Arc::new(CountingFailingStore {
         stalled: false,
         attempts: AtomicUsize::new(0),
@@ -1024,8 +1057,6 @@ async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_no
         .message_buffer_capacity(1)
         .session_mirror_options(
             SessionMirrorOptions::new()
-                .mode(SessionMirrorMode::BestEffort)
-                .flush_mode(SessionMirrorFlushMode::Batched)
                 .retry_backoff([Duration::ZERO, Duration::ZERO])
                 .on_error(move |event| events_cb.lock().unwrap().push(event)),
         )
@@ -1040,6 +1071,9 @@ async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_no
                 assert_eq!(sys.session_id.as_deref(), Some(ID));
                 assert!(sys.uuid().is_some());
                 assert!(sys.typed().is_ok());
+                assert_eq!(sys.extra["attempts"], 3);
+                assert_eq!(sys.extra["operation"], "append");
+                assert!(!saw_result);
                 mirror_errors.push(sys);
             }
             Message::Result(res) => {
@@ -1050,15 +1084,24 @@ async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_no
         }
     }
     assert!(saw_result, "best-effort mode must still deliver result");
-    assert_eq!(failing.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(failing.attempts.load(Ordering::SeqCst), 6);
     assert_eq!(mirror_errors.len(), 2, "main and subagent keys reported");
     {
         let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].attempts, 1);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].attempts, 3);
+        assert_eq!(recorded[0].keys, [SessionKey::new(root, ID).unwrap()]);
+        assert_eq!(recorded[0].dropped_entries, 4);
         assert!(!recorded[0].idempotent);
         assert!(!recorded[0].timed_out);
         assert!(!format!("{:?}", recorded[0]).contains("private"));
+        assert_eq!(recorded[1].attempts, 3);
+        assert_eq!(
+            recorded[1].keys,
+            [SessionKey::subagent(root, ID, "demo").unwrap()]
+        );
+        assert_eq!(recorded[1].dropped_entries, 1);
+        assert!(recorded[1].idempotent);
     }
 
     // Timeout with independent write_timeout (much shorter than request_timeout):
@@ -1071,8 +1114,6 @@ async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_no
     let timeout_cb = timeout_events.clone();
     let options = fixture(root, "mirror", stalled.clone())
         .request_timeout(Duration::from_secs(30))
-        .session_mirror_mode(SessionMirrorMode::BestEffort)
-        .session_mirror_flush_mode(SessionMirrorFlushMode::Batched)
         .session_store_write_timeout(Duration::from_millis(60))
         .on_session_mirror_error(move |event| timeout_cb.lock().unwrap().push(event))
         .build();
@@ -1094,11 +1135,13 @@ async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_no
     }
     assert!(saw_result);
     assert!(saw_mirror_error);
-    assert_eq!(stalled.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(stalled.attempts.load(Ordering::SeqCst), 2);
     let recorded = timeout_events.lock().unwrap();
-    assert_eq!(recorded.len(), 1);
-    assert!(recorded[0].timed_out);
-    assert_eq!(recorded[0].attempts, 1);
+    assert_eq!(recorded.len(), 2);
+    for event in recorded.iter() {
+        assert!(event.timed_out);
+        assert_eq!(event.attempts, 1);
+    }
 }
 
 #[tokio::test]
@@ -1111,6 +1154,7 @@ async fn batched_flush_mode_defers_and_coalesces_until_result_barrier() {
     let mut stream = query(
         "test",
         fixture(root, "mirror", store.clone())
+            .session_mirror_mode(SessionMirrorMode::Strict)
             .session_mirror_flush_mode(SessionMirrorFlushMode::Batched)
             .build(),
     )

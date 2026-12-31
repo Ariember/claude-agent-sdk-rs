@@ -7,8 +7,9 @@ use std::{
 };
 
 use claude_agent_sdk::{
-    ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, CustomTransport, Error, HookEvent,
-    HookFailure, PermissionDecision, SettingsDelivery,
+    ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, CustomTransport, ElicitationResult, Error,
+    HookEvent, HookFailure, McpServer, McpServerConfig, PermissionDecision, SettingsDelivery,
+    UserDialogResult,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -234,4 +235,218 @@ async fn reinitialize_replays_pending_approvals_once_and_preserves_receipts() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reconnect_reopens_the_transport_and_replays_only_valid_pending_interactions() {
+    let (base, mut rx) = fixture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let options = base
+        .on_user_dialog(["confirm"], move |dialog| {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(dialog.request_id, "prompt");
+            assert_eq!(dialog.dialog_kind, "confirm");
+            assert_eq!(dialog.payload["item"], 9);
+            assert_eq!(dialog.tool_use_id.as_deref(), Some("call"));
+            async {
+                UserDialogResult::Completed {
+                    result: json!({"answer":"yes"}),
+                }
+            }
+        })
+        .on_elicitation(|request| async move {
+            assert_eq!(request.request_id(), Some("form"));
+            ElicitationResult::cancel()
+        })
+        .build();
+    let connect = tokio::spawn(ClaudeClient::connect(options));
+    let (args, mut peer) = rx.recv().await.unwrap();
+    let first = peer.read().await;
+    assert_eq!(first["request"]["supportedDialogKinds"], json!(["confirm"]));
+    peer.ok(&first, json!({"revision":1})).await;
+    let old = connect.await.unwrap().unwrap();
+    assert!(matches!(
+        old.reconnect().await,
+        Err(Error::InvalidOption(_))
+    ));
+    old.send_message("once").await.unwrap();
+    assert_eq!(peer.read().await["message"]["content"], "once");
+    drop(peer);
+    assert!(old.next_message().await.is_none());
+
+    let dialog = json!({"type":"control_request","request_id":"prompt","request":{
+        "subtype":"request_user_dialog","dialog_kind":"confirm","payload":{"item":9},"tool_use_id":"call"
+    }});
+    let form = json!({"type":"control_request","request_id":"form","request":{
+        "subtype":"elicitation","mcp_server_name":"remote","message":"Continue?"
+    }});
+    let remote = async {
+        let (_, mut peer) = rx.recv().await.unwrap();
+        let init = peer.read().await;
+        // A mixed-up list must fail before even the first valid callback runs.
+        peer.write(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":init["request_id"],"response":{},
+            "pending_user_dialog_requests":[dialog],"pending_elicitation_requests":[dialog]
+        }}))
+        .await;
+        let (new_args, mut peer) = rx.recv().await.unwrap();
+        assert_eq!(new_args, args);
+        let init = peer.read().await;
+        assert_eq!(init["request"], first["request"]);
+        assert_ne!(init["request_id"], first["request_id"]);
+        peer.ok(&first, json!({"revision":"stale"})).await;
+        peer.write(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":init["request_id"],"response":{"revision":2},
+            "pending_user_dialog_requests":[dialog,dialog],"pending_elicitation_requests":[form,form]
+        }})).await;
+        let mut replies = [peer.read().await, peer.read().await];
+        replies.sort_by(|a, b| {
+            a["response"]["request_id"]
+                .as_str()
+                .cmp(&b["response"]["request_id"].as_str())
+        });
+        assert_eq!(replies[0]["response"]["request_id"], "form");
+        assert_eq!(
+            replies[0]["response"]["response"],
+            json!({"action":"cancel"})
+        );
+        assert_eq!(replies[1]["response"]["request_id"], "prompt");
+        assert_eq!(
+            replies[1]["response"]["response"],
+            json!({"behavior":"completed","result":{"answer":"yes"}})
+        );
+        peer.write(json!({"type":"result","subtype":"success","session_id":"s","is_error":false,"result":"continued"})).await;
+    };
+    let local = async {
+        assert!(matches!(old.reconnect().await, Err(Error::Protocol(_))));
+        let client = old.reconnect().await.unwrap();
+        assert_eq!(client.initialize_response()["revision"], 2);
+        assert_eq!(old.initialize_response()["revision"], 1);
+        assert!(matches!(
+            old.reconnect().await,
+            Err(Error::InvalidOption(_))
+        ));
+        assert_eq!(
+            client.next_message().await.unwrap().unwrap().text(),
+            Some("continued")
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(remote, local)
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reinitialize_deduplicates_a_live_dialog_and_leaves_other_hosts_dialogs_open() {
+    let (base, mut rx) = fixture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let connect = tokio::spawn(ClaudeClient::connect(
+        base.on_user_dialog(["choose"], move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let gate = gate.clone();
+            async move {
+                gate.notified().await;
+                UserDialogResult::Cancelled
+            }
+        })
+        .build(),
+    ));
+    let (_, mut peer) = rx.recv().await.unwrap();
+    let first = peer.read().await;
+    peer.ok(&first, json!({})).await;
+    let client = connect.await.unwrap().unwrap();
+    let dialog = |kind: &str| {
+        json!({"type":"control_request","request_id":kind,
+        "request":{"subtype":"request_user_dialog","dialog_kind":kind,"payload":{}}})
+    };
+    peer.write(dialog("other")).await;
+    peer.write(dialog("choose")).await;
+    let remote = async {
+        let init = peer.read().await;
+        assert_eq!(init["request"]["supportedDialogKinds"], json!(["choose"]));
+        peer.write(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":init["request_id"],"response":{},
+            "pending_user_dialog_requests":[dialog("choose"),dialog("other")]
+        }}))
+        .await;
+        peer.write(json!({"type":"system","subtype":"ready"})).await;
+        let reply = peer.read().await;
+        assert_eq!(reply["response"]["request_id"], "choose");
+        assert_eq!(
+            reply["response"]["response"],
+            json!({"behavior":"cancelled"})
+        );
+    };
+    let local = async {
+        client.reinitialize().await.unwrap();
+        client.next_message().await.unwrap().unwrap();
+        release.notify_one();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(remote, local)
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn local_reconnect_uses_the_fork_uuid_without_repeating_the_fork_or_prompt() {
+    let options = ClaudeOptions::builder()
+        .cli_path(env!("CARGO_BIN_EXE_mock-claude"))
+        .env("MOCK_EDGE", "reconnect")
+        .env_remove("MOCK_LOCK")
+        .resume("22f78d78-098a-47f9-a234-617da3bd53e7")
+        .fork_session(true)
+        .resume_session_at("10111213-1415-4217-8919-112233445566")
+        .resume_drops_turn("10111213-1415-4217-8919-112233445567")
+        .request_timeout(Duration::from_secs(5))
+        .build();
+    let old = ClaudeClient::connect(options).await.unwrap();
+    let server = McpServerConfig::Sdk(McpServer::new("demo", "1").unwrap());
+    let status = old
+        .set_mcp_servers([("demo".to_owned(), server)].into())
+        .await
+        .unwrap();
+    assert!(status.errors.is_empty());
+    old.send_message("initial").await.unwrap();
+    old.next_message().await.unwrap().unwrap();
+    assert!(matches!(
+        old.next_message().await,
+        Some(Err(Error::ProcessExited { code: Some(29) }))
+    ));
+    let client = old.reconnect().await.unwrap();
+    client.send_message("next").await.unwrap();
+    assert_eq!(
+        client.next_message().await.unwrap().unwrap().text(),
+        Some("resumed")
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_reconnect_cannot_fall_back_to_a_fresh_or_unrelated_session() {
+    let base = ClaudeOptions::builder()
+        .cli_path(env!("CARGO_BIN_EXE_mock-claude"))
+        .env("MOCK_EDGE", "graceful")
+        .env_remove("MOCK_LOCK");
+    for builder in [
+        base.clone().continue_conversation(true),
+        base.no_session_persistence(true)
+            .session_id("10111213-1415-4217-8919-112233445567"),
+    ] {
+        let old = ClaudeClient::connect(builder.build()).await.unwrap();
+        old.close().await.unwrap();
+        assert!(matches!(
+            old.reconnect().await,
+            Err(Error::InvalidOption(_))
+        ));
+    }
 }

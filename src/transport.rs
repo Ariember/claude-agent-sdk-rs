@@ -412,6 +412,10 @@ impl Transport {
         Err(error)
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.status.borrow().is_some()
+    }
+
     pub fn begin_close(&self) {
         self.shutdown.send_if_modified(|closing| {
             if *closing {

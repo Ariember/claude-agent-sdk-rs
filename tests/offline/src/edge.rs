@@ -59,7 +59,7 @@ pub fn run() -> bool {
     );
 
     match scenario.as_str() {
-        "mirror" | "restore" | "wrong-project" => {
+        "mirror" | "mirror-at-exit" | "restore" | "wrong-project" => {
             let args: Vec<_> = env::args().collect();
             assert!(args.iter().any(|s| s == "--session-mirror"));
             let config = PathBuf::from(env::var_os("CLAUDE_CONFIG_DIR").unwrap());
@@ -69,7 +69,18 @@ pub fn run() -> bool {
             let id = env::var("MOCK_SESSION_ID").unwrap();
             let main = project.join(format!("{id}.jsonl"));
             let agent = project.join(&id).join("subagents").join("agent-demo.jsonl");
-            if scenario == "restore" {
+            if scenario == "mirror-at-exit" {
+                read_frame(&mut input).unwrap();
+                write_frame(
+                    &mut output,
+                    &json!({"type":"result","subtype":"success","session_id":id,"is_error":false}),
+                );
+                assert!(read_frame(&mut input).is_none());
+                write_frame(
+                    &mut output,
+                    &json!({"type":"transcript_mirror","filePath":main,"entries":[{"type":"tag","tag":"last"}]}),
+                );
+            } else if scenario == "restore" {
                 assert!(args.contains(&format!("--resume={id}")));
                 assert!(!args.iter().any(|s| s == "--continue"));
                 assert_eq!(std::fs::read_to_string(&main).unwrap().lines().count(), 3);
@@ -352,6 +363,47 @@ pub fn run() -> bool {
             assert_ne!(old_id, current_id);
             send_control_response(&mut output, old_id, json!({"mode":"plan"}));
             send_control_response(&mut output, current_id, json!({"mode":"acceptEdits"}));
+        }
+        "reconnect" => {
+            let args: Vec<_> = env::args().collect();
+            let session = "75b8e30b-599b-44f6-851d-89c8079878e1";
+            if args.iter().any(|arg| arg == "--fork-session") {
+                let frame = read_frame(&mut input).unwrap();
+                let (id, kind, _) = parse_control_request(&frame);
+                assert_eq!(kind, "mcp_set_servers");
+                send_control_response(
+                    &mut output,
+                    id,
+                    json!({"added":["demo"],"removed":[],"errors":{}}),
+                );
+                let prompt = read_frame(&mut input).unwrap();
+                assert_eq!(prompt["message"]["content"], "initial");
+                write_frame(
+                    &mut output,
+                    &json!({
+                        "type":"system", "subtype":"init", "session_id":session
+                    }),
+                );
+                process::exit(29);
+            }
+            assert!(args.contains(&format!("--resume={session}")));
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("--resume-session-at=")
+                        || arg.starts_with("--resume-drops-turn=")
+                        || arg.starts_with("--session-id="))
+            );
+            assert_eq!(init["request"]["sdkMcpServers"], json!(["demo"]));
+            let prompt = read_frame(&mut input).unwrap();
+            assert_eq!(prompt["message"]["content"], "next");
+            write_frame(
+                &mut output,
+                &json!({
+                    "type":"result", "subtype":"success", "is_error":false,
+                    "session_id":session, "result":"resumed"
+                }),
+            );
         }
         "pending-exit" => {
             let frame = read_frame(&mut input).unwrap();

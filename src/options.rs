@@ -2,6 +2,7 @@ mod extensions;
 mod launch;
 pub(crate) use launch::Wait;
 mod sandbox;
+mod settings_file;
 
 pub use extensions::{SettingSource, SettingsDelivery};
 pub(crate) use extensions::{validate_agent_name, validate_skill};
@@ -29,7 +30,7 @@ use crate::{
     ElicitationRequest, ElicitationResult, Error, ExternalSessionStore, HookEvent, HookInput,
     HookOutput, HookRequest, McpServer, McpServerToolPolicy, PermissionDecision, Result,
     SessionMirrorError, SessionMirrorFlushMode, SessionMirrorMode, SessionMirrorOptions,
-    ToolPermissionRequest,
+    ToolPermissionRequest, UserDialogRequest, UserDialogResult,
 };
 
 /// CLI permission policy. The CLI evaluates its own rules before asking the SDK.
@@ -100,6 +101,17 @@ pub enum ThinkingDisplay {
 
 const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
 
+/// Put this block between the cacheable prefix and the session-specific suffix
+/// in [`ClaudeOptionsBuilder::system_prompt_blocks`].
+pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+
+#[derive(Clone)]
+enum SystemPrompt {
+    Text(String),
+    Blocks(Vec<String>),
+    File(PathBuf),
+}
+
 fn is_env_truthy(value: &OsStr) -> bool {
     value == "1" || value.eq_ignore_ascii_case("true")
 }
@@ -131,6 +143,8 @@ pub(crate) struct Handlers {
     pub timeout: Option<Duration>,
     pub permission: Option<Callback<ToolPermissionRequest, PermissionDecision>>,
     pub elicitation: Option<Callback<ElicitationRequest, ElicitationResult>>,
+    pub dialog: Option<Callback<UserDialogRequest, UserDialogResult>>,
+    pub dialog_kinds: Vec<String>,
     pub hooks: Vec<Hook>,
     pub servers: BTreeMap<String, McpCallback>,
     pub server_tools: BTreeMap<String, Vec<McpServerToolPolicy>>,
@@ -140,6 +154,7 @@ impl Handlers {
     pub(crate) fn needs_bidirectional_input(&self) -> bool {
         self.permission.is_some()
             || self.elicitation.is_some()
+            || self.dialog.is_some()
             || !self.hooks.is_empty()
             || !self.servers.is_empty()
     }
@@ -167,7 +182,7 @@ pub struct ClaudeOptions {
     effort: Option<Effort>,
     thinking: Option<ThinkingConfig>,
     thinking_display: Option<ThinkingDisplay>,
-    system_prompt: Option<String>,
+    system_prompt: Option<SystemPrompt>,
     append_system_prompt: Option<String>,
     max_turns: Option<u32>,
     max_budget_usd: Option<f64>,
@@ -288,6 +303,18 @@ impl ClaudeOptions {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.extensions.validate(self)?;
+        if self.handlers.dialog.is_some()
+            && (self.handlers.dialog_kinds.is_empty()
+                || self
+                    .handlers
+                    .dialog_kinds
+                    .iter()
+                    .any(|kind| kind.trim().is_empty()))
+        {
+            return Err(Error::InvalidOption(
+                "on_user_dialog requires nonempty dialog kinds",
+            ));
+        }
         if self.await_claim
             && (self.resume.is_some()
                 || self.continue_conversation
@@ -302,6 +329,24 @@ impl ClaudeOptions {
         if self.extensions.exclude_dynamic_sections == Some(true) && self.system_prompt.is_some() {
             return Err(Error::InvalidOption(
                 "exclude_dynamic_sections requires claude_code_preset",
+            ));
+        }
+        if let Some(SystemPrompt::File(path)) = &self.system_prompt
+            && path
+                .to_str()
+                .is_none_or(|s| s.trim().is_empty() || s.contains('\0'))
+        {
+            return Err(Error::InvalidOption("invalid system prompt file path"));
+        }
+        if let Some(SystemPrompt::Blocks(blocks)) = &self.system_prompt
+            && blocks
+                .iter()
+                .filter(|s| *s == SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+                .count()
+                > 1
+        {
+            return Err(Error::InvalidOption(
+                "multiple system prompt cache boundaries",
             ));
         }
         self.validate_launch()?;
@@ -492,7 +537,6 @@ impl ClaudeOptions {
                 self.permission_mode.map(PermissionMode::as_str),
             ),
             ("--effort", self.effort.map(Effort::as_str)),
-            ("--system-prompt", self.system_prompt.as_deref()),
             (
                 "--append-system-prompt",
                 self.append_system_prompt.as_deref(),
@@ -503,6 +547,14 @@ impl ClaudeOptions {
             if let Some(value) = value {
                 args.push(format!("{flag}={value}"));
             }
+        }
+        match &self.system_prompt {
+            Some(SystemPrompt::Text(text)) => args.push(format!("--system-prompt={text}")),
+            Some(SystemPrompt::File(path)) => {
+                args.push(format!("--system-prompt-file={}", path.display()));
+            }
+            // Block boundaries are preserved on the initialize request.
+            Some(SystemPrompt::Blocks(_)) | None => {}
         }
         if let Some(limit) = self.max_turns {
             args.push(format!("--max-turns={limit}"));
@@ -637,7 +689,26 @@ impl ClaudeOptionsBuilder {
 
     /// Replace the default Claude Code preset with a custom system prompt.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.0.system_prompt = Some(prompt.into());
+        self.0.system_prompt = Some(SystemPrompt::Text(prompt.into()));
+        self
+    }
+
+    /// Replace the preset with an array of custom blocks sent over stdin.
+    /// Use [`SYSTEM_PROMPT_DYNAMIC_BOUNDARY`] as a separate element to mark
+    /// the start of content that must stay out of the cross-session cache.
+    pub fn system_prompt_blocks(
+        mut self,
+        blocks: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.0.system_prompt = Some(SystemPrompt::Blocks(
+            blocks.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
+    /// Have the CLI read a custom system prompt from a file relative to its cwd.
+    pub fn system_prompt_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.0.system_prompt = Some(SystemPrompt::File(path.into()));
         self
     }
 
@@ -705,15 +776,15 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Set whether mirror write failures abort the session (`Strict`, default)
-    /// or emit redacted error events and continue (`BestEffort`).
+    /// Mirror write failures emit redacted events and continue by default
+    /// (`BestEffort`). Select `Strict` to abort the session on the first failure.
     pub fn session_mirror_mode(mut self, mode: SessionMirrorMode) -> Self {
         self.0.session_mirror.mode = mode;
         self
     }
 
-    /// Set whether mirror frames start flushing immediately (`Eager`, default)
-    /// or buffer until a result barrier, EOF, or pending size threshold (`Batched`).
+    /// Mirror frames are batched until a result, idle, EOF or a size threshold
+    /// by default. Select `Eager` to start flushing immediately.
     pub fn session_mirror_flush_mode(mut self, mode: SessionMirrorFlushMode) -> Self {
         self.0.session_mirror.flush_mode = mode;
         self
@@ -866,6 +937,22 @@ impl ClaudeOptionsBuilder {
         Fut: Future<Output = ElicitationResult> + Send + 'static,
     {
         self.0.handlers.elicitation = Some(Arc::new(move |r| Box::pin(callback(r))));
+        self
+    }
+
+    /// Declare the dialog kinds this host can display and answer. Applies to
+    /// both live and replayed dialogs. Undeclared kinds are left for other hosts.
+    pub fn on_user_dialog<F, Fut>(
+        mut self,
+        kinds: impl IntoIterator<Item = impl Into<String>>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(UserDialogRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = UserDialogResult> + Send + 'static,
+    {
+        self.0.handlers.dialog_kinds = kinds.into_iter().map(Into::into).collect();
+        self.0.handlers.dialog = Some(Arc::new(move |r| Box::pin(callback(r))));
         self
     }
 

@@ -109,6 +109,55 @@ fn prompt_selection_preserves_appended_instructions() {
 }
 
 #[test]
+fn custom_prompt_blocks_and_files_replace_each_other_without_flattening() {
+    let blocks = ["static", SYSTEM_PROMPT_DYNAMIC_BOUNDARY, "dynamic\ncontent"];
+    let builder = ClaudeOptions::builder()
+        .system_prompt_file("old.md")
+        .system_prompt_blocks(blocks)
+        .system_prompt_snapshot(false);
+    let options = checked(builder.clone());
+    let fields = options.extensions.initialize_fields(&options).unwrap();
+    assert_eq!(
+        fields["systemPrompt"],
+        json!([
+            "static",
+            "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__",
+            "dynamic\ncontent"
+        ])
+    );
+    assert_eq!(fields["systemPromptSnapshot"], false);
+    assert!(
+        !options
+            .args()
+            .iter()
+            .any(|a| a.starts_with("--system-prompt") || a.contains("dynamic"))
+    );
+    invalid(builder.clone().exclude_dynamic_sections(true));
+    let file = builder.system_prompt_file("--prompts/代码 审核.md");
+    let options = checked(file.clone());
+    assert!(
+        !options
+            .extensions
+            .initialize_fields(&options)
+            .unwrap()
+            .contains_key("systemPrompt")
+    );
+    assert!(
+        options
+            .args()
+            .contains(&"--system-prompt-file=--prompts/代码 审核.md".into())
+    );
+    assert_eq!(
+        checked(file.clone().claude_code_preset()).args(),
+        ClaudeOptions::default().args()
+    );
+    invalid(file.exclude_dynamic_sections(true));
+    invalid(ClaudeOptions::builder().system_prompt_file("secret\0.md"));
+    invalid(ClaudeOptions::builder().system_prompt_file("  "));
+    invalid(ClaudeOptions::builder().system_prompt_blocks([SYSTEM_PROMPT_DYNAMIC_BOUNDARY; 2]));
+}
+
+#[test]
 fn max_budget_usd_requires_a_positive_finite_amount() {
     for amount in [0.0, -0.0, -1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         invalid(ClaudeOptions::builder().max_budget_usd(amount));
@@ -440,4 +489,34 @@ fn permission_prompt_tool_auto_fallback_and_mcp_tool_policies_validate() {
                 .with_tool_policies([McpServerToolPolicy::always_ask("x")]),
         ),
     );
+}
+
+#[test]
+fn background_ceiling_matches_child_environment_and_timer_range() {
+    const NAME: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+    let base = ClaudeOptions::builder().env_clear();
+    for (value, ms) in [
+        ("0", None),
+        (" 250 ", Some(250)),
+        ("-100", Some(600_000)),
+        ("invalid", Some(600_000)),
+        ("3000000000", Some(2_147_483_647)),
+    ] {
+        assert_eq!(
+            checked(base.clone().env(NAME, value)).background_wait_ceiling(),
+            ms.map(Duration::from_millis)
+        );
+    }
+    let options = checked(
+        base.clone()
+            .env(NAME, "100")
+            .background_wait_ceiling(Duration::ZERO),
+    );
+    assert_eq!(options.background_wait_ceiling(), None);
+    assert_eq!(options.child_env(NAME), Some("0".into()));
+    invalid(
+        base.clone()
+            .background_wait_ceiling(Duration::from_nanos(1)),
+    );
+    invalid(base.background_wait_ceiling(Duration::from_millis(2_147_483_648)));
 }

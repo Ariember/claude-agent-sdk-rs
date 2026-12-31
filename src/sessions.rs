@@ -1193,7 +1193,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn strip_windows_verbatim_prefix(path: &str) -> String {
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else if let Some(rest) = path.strip_prefix(r"\\?\") {

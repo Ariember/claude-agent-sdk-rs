@@ -148,29 +148,47 @@ struct PendingPrompt {
     finished: bool,
 }
 
+/// The reader and interrupt control reply can run in either order. Only an
+/// idle consumed since the request, with no intervening result or new input,
+/// can finish that interrupted response.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InterruptPoint {
+    prompts: u64,
+    results: u64,
+    idles: u64,
+}
+
+struct Interrupted {
+    point: InterruptPoint,
+    prompts: HashSet<String>,
+}
+
 /// Tracks outgoing user prompts and matches them against consumed results and
 /// `command_lifecycle` frames.
 #[derive(Default)]
 pub(crate) struct PromptLedger {
     pending: VecDeque<PendingPrompt>,
-    prompts_written: u64,
+    progress: InterruptPoint,
+    interrupted: Option<Interrupted>,
+    idle: bool,
     written_at_last_answer: u64,
     results_list_prompts: bool,
 }
 
 impl PromptLedger {
     pub fn record(&mut self, uuid: String) {
+        self.finish_interrupt();
         self.pending.push_back(PendingPrompt {
             uuid,
             finished: false,
         });
-        self.prompts_written += 1;
+        self.progress.prompts += 1;
     }
 
     pub fn unrecord(&mut self, uuid: &str) {
         if let Some(pos) = self.pending.iter().rposition(|p| p.uuid == uuid) {
             self.pending.remove(pos);
-            self.prompts_written = self.prompts_written.saturating_sub(1);
+            self.progress.prompts = self.progress.prompts.saturating_sub(1);
         }
     }
 
@@ -182,7 +200,58 @@ impl PromptLedger {
         self.pending.len()
     }
 
+    pub fn interrupt_point(&self) -> InterruptPoint {
+        self.progress
+    }
+
+    pub fn confirm_interrupt(
+        &mut self,
+        point: InterruptPoint,
+        receipt: Option<&crate::InterruptReceipt>,
+    ) {
+        if let Some(cancelled) = receipt.and_then(|r| r.cancelled.as_ref()) {
+            self.pending
+                .retain(|entry| !cancelled.contains(&entry.uuid));
+        }
+        if point.prompts == self.progress.prompts && point.results == self.progress.results {
+            // A legacy peer says nothing about the queue. Only the prompt
+            // at its head can be retired by an idle without a result.
+            let prompts: HashSet<_> = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|(index, entry)| {
+                    receipt.map_or(*index == 0, |reply| {
+                        !reply.still_queued.contains(&entry.uuid)
+                    })
+                })
+                .map(|(_, entry)| entry.uuid.clone())
+                .collect();
+            self.interrupted = (self.pending.is_empty() || !prompts.is_empty())
+                .then_some(Interrupted { point, prompts });
+        }
+    }
+
+    pub fn interrupted_idle(&self) -> bool {
+        self.idle
+            && self
+                .interrupted
+                .as_ref()
+                .is_some_and(|interrupt| self.progress.idles > interrupt.point.idles)
+    }
+
+    pub fn finish_interrupt(&mut self) {
+        if self.interrupted_idle()
+            && let Some(interrupt) = self.interrupted.take()
+        {
+            self.pending
+                .retain(|entry| !interrupt.prompts.contains(&entry.uuid));
+        }
+    }
+
     pub fn account_result(&mut self, result: &ResultMessage) -> bool {
+        self.progress.results += 1;
+        self.interrupted = None;
         let answered = if let Some(ids) = result_prompt_uuids(result) {
             self.results_list_prompts = true;
             let before = self.pending.len();
@@ -199,7 +268,7 @@ impl PromptLedger {
             prompted
         };
         if answered {
-            self.written_at_last_answer = self.prompts_written;
+            self.written_at_last_answer = self.progress.prompts;
         }
         self.drop_finished();
         answered
@@ -221,11 +290,27 @@ impl PromptLedger {
         }
     }
 
-    pub fn on_idle(&mut self) {
+    /// Returns true when this idle follows a confirmed interrupt.
+    pub fn on_idle(&mut self) -> bool {
+        self.idle = true;
+        self.progress.idles += 1;
         self.drop_finished();
-        if !self.results_list_prompts && self.prompts_written == self.written_at_last_answer {
+        if !self.results_list_prompts && self.progress.prompts == self.written_at_last_answer {
             self.pending.clear();
         }
+        if !self.interrupted_idle() {
+            return false;
+        }
+        // A new prompt sent before this idle was read must not inherit the
+        // response boundary of the interrupted turn.
+        if self
+            .interrupted
+            .as_ref()
+            .is_some_and(|i| i.point.prompts < self.progress.prompts)
+        {
+            self.finish_interrupt();
+        }
+        true
     }
 
     fn drop_finished(&mut self) {
@@ -270,8 +355,8 @@ impl TaskState {
                     "session_state_changed" => {
                         self.session_state =
                             parse_session_state(fields.get("state").and_then(Value::as_str));
-                        if self.session_state == Some(SessionStateKind::Idle) {
-                            ledger.on_idle();
+                        if self.session_state == Some(SessionStateKind::Idle) && ledger.on_idle() {
+                            self.finish_interrupted_agents();
                         }
                         effect.session_state_changed = true;
                     }
@@ -342,7 +427,28 @@ impl TaskState {
                 }
             }
         }
+        if effect.starts_main_turn
+            || (effect.session_state_changed && self.session_state != Some(SessionStateKind::Idle))
+        {
+            ledger.idle = false;
+        }
         effect
+    }
+
+    pub fn agents_running(&self) -> bool {
+        !self.active_agents.is_empty() || !self.bg_agent_ids.is_empty()
+    }
+
+    /// The CLI can stop agents at interrupt without sending their terminal
+    /// notifications. Do not carry those waits into the next user turn.
+    /// The public snapshot still reflects exactly what the CLI last reported.
+    pub fn finish_interrupted_agents(&mut self) {
+        for id in self.active_agents.drain() {
+            self.active_all.remove(&id);
+        }
+        for id in self.bg_agent_ids.drain() {
+            self.bg_snapshot_ids.remove(&id);
+        }
     }
 
     pub fn background_busy(&self, wait: Wait) -> bool {
@@ -352,9 +458,7 @@ impl TaskState {
         );
         match wait {
             Wait::FirstResult => false,
-            Wait::Agents => {
-                !self.active_agents.is_empty() || !self.bg_agent_ids.is_empty() || state_busy
-            }
+            Wait::Agents => self.agents_running() || state_busy,
             Wait::All => {
                 !self.active_all.is_empty() || !self.bg_snapshot_ids.is_empty() || state_busy
             }
@@ -366,6 +470,35 @@ impl TaskState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn finishing_an_interrupt_keeps_surviving_and_new_prompts() {
+        let mut ledger = PromptLedger::default();
+        ledger.record("active".into());
+        ledger.record("survivor".into());
+        ledger.record("cancelled".into());
+        let point = ledger.interrupt_point();
+        ledger.on_idle();
+        let receipt = crate::InterruptReceipt {
+            still_queued: vec!["survivor".into()],
+            cancelled: Some(vec!["cancelled".into()]),
+            extra: Map::new(),
+        };
+        ledger.confirm_interrupt(point, Some(&receipt));
+        assert!(!ledger.contains("cancelled"));
+        assert!(ledger.interrupted_idle());
+        ledger.record("later".into());
+        assert!(!ledger.interrupted_idle());
+        assert!(!ledger.contains("active"));
+        assert!(ledger.contains("survivor"));
+        assert!(ledger.contains("later"));
+        let next = ledger.interrupt_point();
+        ledger.confirm_interrupt(next, None);
+        assert!(!ledger.interrupted_idle(), "must see a new idle");
+        ledger.on_idle();
+        ledger.finish_interrupt();
+        assert!(ledger.contains("later"));
+    }
 
     #[test]
     fn background_snapshot_ignores_foreground_task_started_and_replaces_on_snapshot() {

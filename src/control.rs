@@ -3,10 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     panic::AssertUnwindSafe,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -22,7 +19,7 @@ use tokio::{
 use crate::{
     ClaudeOptions, ContextUsageDetail, ControlError, ElicitationRequest, Error, HookEvent,
     HookRequest, McpPermissionMode, Message, PermissionMode, ReadFileEncoding, ReloadPluginConfig,
-    Result, ToolPermissionRequest, UpdateSettingsSource, UserMessage,
+    Result, ToolPermissionRequest, UpdateSettingsSource, UserDialogRequest, UserMessage,
     error::deadline,
     options::Handlers,
     sessions::{SessionMirror, SessionMirrorError},
@@ -249,12 +246,17 @@ impl Drop for Registration<'_> {
     }
 }
 
+const PENDING_REQUESTS: [(&str, &str); 3] = [
+    ("pending_permission_requests", "can_use_tool"),
+    ("pending_user_dialog_requests", "request_user_dialog"),
+    ("pending_elicitation_requests", "elicitation"),
+];
+
 fn dispatch_reply(table: &Replies, mut frame: Value) -> Result<Vec<Value>> {
-    // Pending approvals are siblings of the payload, and are authoritative
+    // Pending requests are siblings of the payload, and are authoritative
     // only on a successful reply to a live initialize request.
-    let pending = frame
-        .as_object_mut()
-        .and_then(|m| m.remove("pending_permission_requests"));
+    let pending = PENDING_REQUESTS
+        .map(|(key, kind)| (kind, frame.as_object_mut().and_then(|m| m.remove(key))));
     let reply: Reply =
         serde_json::from_value(frame).map_err(|_| Error::Protocol("malformed control_response"))?;
     let sender = table
@@ -264,25 +266,29 @@ fn dispatch_reply(table: &Replies, mut frame: Value) -> Result<Vec<Value>> {
     if let Some(target) = sender {
         let mut replay = Vec::new();
         if let (Some(checks), ReplyBody::Success { response }) = (target.initialize, &reply.body) {
-            let checked = checks.check(response).and_then(|()| match pending {
-                None => Ok(Vec::new()),
-                Some(Value::Array(requests))
-                    if requests.iter().all(|request| {
-                        request["type"] == "control_request"
-                            && request["request"]["subtype"] == "can_use_tool"
-                            && request_id(request).is_ok()
-                    }) =>
-                {
-                    Ok(requests)
+            let checked = checks.check(response).and_then(|()| {
+                // Validate all lists before dispatching any callback. Never
+                // replay an arbitrary tool call from an initialization reply.
+                for (kind, requests) in pending {
+                    let Some(requests) = requests else { continue };
+                    let Value::Array(requests) = requests else {
+                        return Err(Error::Protocol("invalid pending control request list"));
+                    };
+                    for request in requests {
+                        if request["type"] != "control_request"
+                            || request["request"]["subtype"] != kind
+                            || request_id(&request).is_err()
+                        {
+                            return Err(Error::Protocol("invalid pending control request"));
+                        }
+                        replay.push(request);
+                    }
                 }
-                _ => Err(Error::Protocol("invalid pending permission requests")),
+                Ok(())
             });
-            match checked {
-                Ok(requests) => replay = requests,
-                Err(err) => {
-                    let _ = target.tx.send(Err(err.clone()));
-                    return Err(err);
-                }
+            if let Err(err) = checked {
+                let _ = target.tx.send(Err(err.clone()));
+                return Err(err);
             }
         }
         if target.tx.send(Ok(reply.body)).is_ok() {
@@ -404,6 +410,13 @@ async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
                 }
             }
             serde_json::to_value(output).map_err(|_| "invalid hook output")
+        }
+        Some("request_user_dialog") => {
+            let req: UserDialogRequest =
+                serde_json::from_value(request).map_err(|_| "invalid user dialog request")?;
+            let callback = handlers.dialog.as_ref().ok_or("no user dialog handler")?;
+            let result = run_callback(handlers.timeout, callback(req)).await?;
+            serde_json::to_value(result).map_err(|_| "invalid user dialog result")
         }
         Some("elicitation") => {
             let req: ElicitationRequest =
@@ -531,6 +544,7 @@ impl Delivery {
 
 struct Router {
     tasks: TaskTracker,
+    session_id: watch::Sender<Option<String>>,
     pending: Arc<Replies>,
     handlers: watch::Receiver<Arc<Handlers>>,
     messages: Delivery,
@@ -543,7 +557,7 @@ impl Router {
         // Callbacks can wait on other SDK requests, including interrupt. The
         // stdout reader must never await a callback or a blocked stdin write.
         let mut jobs = JoinSet::<(String, Result<()>)>::new();
-        let mut active = HashMap::<String, AbortHandle>::new();
+        let mut active = HashMap::<String, (AbortHandle, Option<&str>)>::new();
         let mut replay = Vec::<Value>::new().into_iter();
         loop {
             let mut frame = if let Some(request) = replay.next() {
@@ -576,10 +590,14 @@ impl Router {
                             return self.messages.flush().await;
                         }
                     },
-                    Some(done) = jobs.join_next(), if !jobs.is_empty() => {
+                    Some(done) = jobs.join_next_with_id(), if !jobs.is_empty() => {
                         match done {
-                            Ok((id, result)) => {
-                                active.remove(&id);
+                            Ok((job_id, (id, result))) => {
+                                // A cancelled request may already have been
+                                // redelivered with the same control ID.
+                                if active.get(&id).is_some_and(|(job, _)| job.id() == job_id) {
+                                    active.remove(&id);
+                                }
                                 result?;
                             }
                             Err(err) if err.is_cancelled() => {}
@@ -594,25 +612,38 @@ impl Router {
                     replay = dispatch_reply(&self.pending, frame["response"].take())?.into_iter();
                 }
                 Some("control_cancel_request") => {
-                    if let Some(job) = active.remove(request_id(&frame)?) {
+                    if let Some((job, _)) = active.remove(request_id(&frame)?) {
                         job.abort();
                     }
                 }
                 Some("control_request") => {
                     let id = request_id(&frame)?.to_owned();
-                    if active.contains_key(&id) {
-                        if frame["request"]["subtype"] == "can_use_tool" {
+                    let mut request = frame["request"].take();
+                    let replay_kind = PENDING_REQUESTS
+                        .iter()
+                        .find_map(|&(_, kind)| (request["subtype"] == kind).then_some(kind));
+                    if let Some((_, running)) = active.get(&id) {
+                        if replay_kind.is_some() && *running == replay_kind {
                             continue;
                         }
                         return Err(Error::Protocol("duplicate control request_id"));
                     }
-                    let mut request = frame["request"].take();
-                    if request["subtype"] == "can_use_tool" {
+                    if replay_kind.is_some() {
                         request["request_id"] = json!(id);
                     }
                     // Snapshot at dispatch so a server update never changes an
                     // in-flight call or holds the registry lock over an await.
                     let handlers = self.handlers.borrow().clone();
+                    if request["subtype"] == "request_user_dialog"
+                        && !handlers
+                            .dialog_kinds
+                            .iter()
+                            .any(|kind| request["dialog_kind"] == *kind)
+                    {
+                        // Another attached host may own this dialog. Even a
+                        // cancellation here would settle it for every client.
+                        continue;
+                    }
                     let writer = writer.clone();
                     let timeout = self.timeout;
                     let key = id.clone();
@@ -626,7 +657,7 @@ impl Router {
                             deadline("callback response", timeout, writer.send(&reply)).await;
                         (id, sent)
                     });
-                    active.insert(key, task);
+                    active.insert(key, (task, replay_kind));
                 }
                 Some("transcript_mirror") if self.mirror.is_some() => {
                     let errors = self
@@ -640,6 +671,12 @@ impl Router {
                 Some(_) => {
                     let message = Message::try_from(frame)
                         .map_err(|_| Error::Protocol("malformed message payload"))?;
+                    if (matches!(&message, Message::System(event) if event.subtype == "init")
+                        || matches!(message, Message::Result(_) | Message::ConversationReset(_)))
+                        && let Some(id) = message.session_id()
+                    {
+                        self.session_id.send_replace(Some(id.to_owned()));
+                    }
                     let output = self.tasks.track(message)?;
                     if (output.message.is_result() || crate::tasks::is_idle_state(&output.message))
                         && let Some(mirror) = &mut self.mirror
@@ -663,7 +700,8 @@ pub(crate) struct Control {
     pub handlers: watch::Sender<Arc<Handlers>>,
     pub mcp_update: tokio::sync::Mutex<()>,
     pending: Arc<Replies>,
-    counter: AtomicU64,
+    session_id: watch::Receiver<Option<String>>,
+    reopen: tokio::sync::Mutex<Option<Box<ClaudeOptions>>>,
     pub timeout: Duration,
     initialize_timeout: Duration,
     initialize_fields: Map<String, Value>,
@@ -674,19 +712,32 @@ impl Control {
         mut options: ClaudeOptions,
     ) -> Result<(Self, mpsc::Receiver<Packet>, Value)> {
         options.validate()?;
+        options.prepare_settings()?;
+        // Keep the original configuration, never the paths of temporary MCP
+        // files or a materialized transcript. Ordinary launches can move it.
+        let original = (options.can_reconnect() && options.has_temporary_launch_files())
+            .then(|| Box::new(options.clone()));
         let mcp_file = options.prepare_mcp()?;
         let mirror = SessionMirror::prepare(&mut options).await?;
         let (messages, rx) = mpsc::channel(options.message_capacity);
         let pending = Arc::new(Replies::default());
         let timeout = options.request_timeout;
         let mut initialize_fields = options.extensions.initialize_fields(&options)?;
+        if !options.handlers.dialog_kinds.is_empty() {
+            initialize_fields.insert(
+                "supportedDialogKinds".into(),
+                json!(options.handlers.dialog_kinds),
+            );
+        }
         if options.ask_when_auto_mode_cannot_check {
             initialize_fields.insert("askWhenAutoModeCannotCheck".into(), true.into());
         }
         let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
         let (tracker, tasks) = TaskTracker::new();
+        let (session_tx, session_id) = watch::channel(None);
         let router = Router {
             tasks: tracker,
+            session_id: session_tx,
             mirror,
             pending: pending.clone(),
             handlers: routes,
@@ -707,13 +758,48 @@ impl Control {
             handlers,
             mcp_update: tokio::sync::Mutex::new(()),
             pending,
-            counter: AtomicU64::new(1),
+            session_id,
             timeout,
             initialize_timeout: options.initialize_timeout.unwrap_or(timeout),
             initialize_fields,
+            reopen: tokio::sync::Mutex::new(options.can_reconnect().then(|| {
+                let mut saved = original.unwrap_or_else(|| Box::new(options));
+                // Dynamic server registration can supersede the initial routes.
+                saved.handlers = Handlers::default();
+                saved
+            })),
         };
         let info = control.initialize(true).await?;
         Ok((control, rx, info))
+    }
+
+    pub async fn reconnect(&self) -> Result<crate::ClaudeClient> {
+        if !self.transport.is_finished() {
+            return Err(Error::InvalidOption("connection is still active"));
+        }
+        let mut saved = self
+            .reopen
+            .try_lock()
+            .map_err(|_| Error::InvalidOption("reconnect already in progress"))?;
+        let mut options = saved
+            .as_deref()
+            .ok_or(Error::InvalidOption(
+                "connection is not resumable or already replaced",
+            ))?
+            .clone();
+        {
+            // Do not snapshot a transient registry while set_mcp_servers is
+            // rolling back a failed or cancelled request on the old transport.
+            let _update = self
+                .mcp_update
+                .try_lock()
+                .map_err(|_| Error::InvalidOption("MCP server update still in progress"))?;
+            options.handlers = self.handlers.borrow().as_ref().clone();
+        }
+        let options = options.resume_after_disconnect(self.session_id.borrow().as_deref())?;
+        let client = crate::ClaudeClient::connect(options).await?;
+        *saved = None;
+        Ok(client)
     }
 
     pub async fn initialize(&self, first: bool) -> Result<Value> {
@@ -754,7 +840,9 @@ impl Control {
         checks: Option<InitializeChecks>,
     ) -> Result<Value> {
         let operation = request.operation();
-        let id = format!("req_{}", self.counter.fetch_add(1, Ordering::Relaxed));
+        // Reattaching to a remote peer can replay the previous connection's
+        // replies. Never let an old initialize receipt complete a new request.
+        let id = format!("req_{}", uuid::Uuid::new_v4());
         let (registration, reply) = Registration::new(&self.pending, id, checks);
         let frame = json!({
             "type":"control_request",

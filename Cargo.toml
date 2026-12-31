@@ -10,6 +10,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 publish = ["crates-io"]
+# Claude Code is installed separately. Keep CLI binaries out of the crate.
 include = ["src/**", "examples/**", "tests/real_cli.rs", "tests/support/**", "README.md", "LICENSE", "CHANGELOG.md", "Cargo.toml", "Cargo.lock"]
 description = "Unofficial async Rust SDK for the local Claude Code CLI"
 readme = "README.md"
@@ -31,4 +32,4 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "test-util"] }

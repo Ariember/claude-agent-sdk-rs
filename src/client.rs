@@ -1,9 +1,11 @@
+mod info;
 mod spare;
+pub use info::{AccountInfo, ModelInfo};
 pub use spare::{ClaimOptions, SpareProcess, prewarm_spare};
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::Duration,
 };
 
@@ -12,7 +14,10 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::{
+    sync::{Mutex, Notify, mpsc},
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     ClaudeOptions, Error, Message, PermissionMode, Result, UserContent, UserMessage,
@@ -46,9 +51,11 @@ struct Session {
     control: Control,
     inbox: Mutex<Inbox>,
     ledger: StdMutex<PromptLedger>,
-    prompt_notify: Notify,
+    response_notify: Notify,
     init: Value,
+    latest_init: RwLock<Option<Value>>,
     wait: Wait,
+    background_ceiling: Option<Duration>,
     idle_timeout: Option<Duration>,
 }
 
@@ -56,12 +63,14 @@ struct ObservedOutput {
     output: Output,
     effect: FrameEffect,
     bg_busy: bool,
+    agents_running: bool,
     unanswered: usize,
     session_state: Option<SessionStateKind>,
 }
 
-enum NextOrPrompt {
-    PromptArrived,
+enum ResponseRead {
+    End,
+    InterruptGrace,
     Eof,
     Item(Box<ObservedOutput>),
 }
@@ -78,8 +87,17 @@ impl ClaudeClient {
     }
 
     /// Spawn the local CLI, start the readers and wait for the initialize response.
-    pub async fn connect(options: ClaudeOptions) -> Result<Self> {
+    pub async fn connect(mut options: ClaudeOptions) -> Result<Self> {
+        // Even first-result clients need an idle frame after an interrupt.
+        const STATE_ENV: &str = "CLAUDE_CODE_SDK_READS_SESSION_STATE";
+        if options.custom_transport.is_none()
+            && options.env_override(STATE_ENV).is_none()
+            && options.child_env(STATE_ENV).is_none()
+        {
+            options.set_env(STATE_ENV.into(), Some("1".into()));
+        }
         let idle_timeout = options.idle_timeout;
+        let background_ceiling = options.background_wait_ceiling();
         let wait = options.wait;
         let (control, messages, init) = Control::connect(options).await?;
         Ok(Self(Arc::new(Session {
@@ -91,9 +109,11 @@ impl ClaudeClient {
                 ended: false,
             }),
             ledger: StdMutex::new(PromptLedger::default()),
-            prompt_notify: Notify::new(),
+            response_notify: Notify::new(),
             init,
+            latest_init: RwLock::new(None),
             wait,
+            background_ceiling,
             idle_timeout,
         })))
     }
@@ -103,10 +123,24 @@ impl ClaudeClient {
         &self.0.init
     }
 
-    /// Refresh capabilities and redispatch pending approvals after a transport gap.
+    /// Refresh capabilities and redispatch pending control requests after a transport gap.
     /// The original initialize_response remains the startup snapshot.
     pub async fn reinitialize(&self) -> Result<Value> {
-        self.control().initialize(false).await
+        let init = self.control().initialize(false).await?;
+        *self.0.latest_init.write().expect("initialization poisoned") = Some(init.clone());
+        Ok(init)
+    }
+
+    /// Open and initialize a replacement after EOF or completed shutdown.
+    /// The old client and its clones stay disconnected. A failed attempt can
+    /// be retried. Only one replacement can succeed per connection.
+    ///
+    /// A custom transport must reconnect to the same peer. A local CLI resumes
+    /// the persisted session by UUID. Claimed spare processes are unsupported.
+    /// Startup options and current SDK callbacks are retained. User messages
+    /// and runtime controls are never automatically resent.
+    pub async fn reconnect(&self) -> Result<Self> {
+        self.control().reconnect().await
     }
 
     /// OS process ID at spawn time, or zero for custom transports.
@@ -135,7 +169,7 @@ impl ClaudeClient {
         }
         let id = stamp(&mut message);
         {
-            let mut ledger = self.0.ledger.lock().expect("prompt ledger poisoned");
+            let mut ledger = self.ledger();
             if reject_duplicate && ledger.contains(&id) {
                 return Err(Error::InvalidOption("duplicate pending user message UUID"));
             }
@@ -143,20 +177,20 @@ impl ClaudeClient {
         }
         // Wake any active receive_response() waiting between turns before the
         // peer can receive this prompt and emit its init frame.
-        self.0.prompt_notify.notify_waiters();
+        self.0.response_notify.notify_waiters();
         if let Err(err) = self.0.control.send_user(message).await {
-            self.0
-                .ledger
-                .lock()
-                .expect("prompt ledger poisoned")
-                .unrecord(&id);
+            self.ledger().unrecord(&id);
             return Err(err);
         }
         Ok(())
     }
 
+    fn ledger(&self) -> std::sync::MutexGuard<'_, PromptLedger> {
+        self.0.ledger.lock().expect("prompt ledger poisoned")
+    }
+
     fn unanswered_prompts(&self) -> usize {
-        self.0.ledger.lock().expect("prompt ledger poisoned").len()
+        self.ledger().len()
     }
 
     /// Receive the next application frame. EOF yields the process error once
@@ -191,16 +225,18 @@ impl ClaudeClient {
             })
         };
         if let Some(output) = output {
-            let mut ledger = self.0.ledger.lock().expect("prompt ledger poisoned");
+            let mut ledger = self.ledger();
             let effect = inbox.tasks.observe(&output.message, &mut ledger);
             let unanswered = ledger.len();
             drop(ledger);
             let bg_busy = inbox.tasks.background_busy(wait);
+            let agents_running = inbox.tasks.agents_running();
             let session_state = inbox.tasks.session_state();
             return Some(Ok(ObservedOutput {
                 output,
                 effect,
                 bg_busy,
+                agents_running,
                 unanswered,
                 session_state,
             }));
@@ -229,33 +265,29 @@ impl ClaudeClient {
         }
     }
 
-    async fn next_observed_or_prompt(
+    async fn read_response(
         &self,
         wait: Wait,
-        stop: impl Fn() -> bool,
-    ) -> Result<NextOrPrompt> {
+        boundary: impl Fn(&mut TaskState) -> Option<ResponseRead>,
+    ) -> Result<ResponseRead> {
         let read = async {
             let mut inbox = self.0.inbox.lock().await;
             loop {
-                let notified = self.0.prompt_notify.notified();
+                let notified = self.0.response_notify.notified();
                 tokio::pin!(notified);
-                // Register before checking stop() so a concurrent send cannot miss wakeup.
+                // Register before checking for an interrupt or a concurrent send.
                 notified.as_mut().enable();
-                if stop() {
-                    return Ok(NextOrPrompt::PromptArrived);
+                if let Some(end) = boundary(&mut inbox.tasks) {
+                    return Ok(end);
                 }
                 tokio::select! {
                     biased;
-                    _ = &mut notified => {
-                        if stop() {
-                            return Ok(NextOrPrompt::PromptArrived);
-                        }
-                    }
+                    _ = &mut notified => continue,
                     item = self.recv_observed(&mut inbox, wait) => {
                         return match item {
-                            Some(Ok(item)) => Ok(NextOrPrompt::Item(Box::new(item))),
+                            Some(Ok(item)) => Ok(ResponseRead::Item(Box::new(item))),
                             Some(Err(err)) => Err(err),
-                            None => Ok(NextOrPrompt::Eof),
+                            None => Ok(ResponseRead::Eof),
                         };
                     }
                 }
@@ -283,6 +315,8 @@ impl ClaudeClient {
             turn_open: false,
             answered: false,
             had_own_prompt: self.unanswered_prompts() > 0,
+            clock: BackgroundWait::new(self.0.background_ceiling),
+            interrupt_grace: false,
             done: false,
         };
         stream::try_unfold(state, |mut state| async move {
@@ -303,16 +337,22 @@ impl ClaudeClient {
         &self,
         cancel_queued: bool,
     ) -> Result<Option<InterruptReceipt>> {
+        let point = self.ledger().interrupt_point();
         let reply = self
             .control()
             .request(Request::Interrupt { cancel_queued })
             .await?;
-        if reply.is_null() || reply.as_object().is_some_and(|m| m.is_empty()) {
-            return Ok(None);
-        }
-        serde_json::from_value(reply)
-            .map(Some)
-            .map_err(|_| Error::Protocol("invalid interrupt receipt"))
+        let receipt = if reply.is_null() || reply.as_object().is_some_and(|m| m.is_empty()) {
+            None
+        } else {
+            Some(
+                serde_json::from_value(reply)
+                    .map_err(|_| Error::Protocol("invalid interrupt receipt"))?,
+            )
+        };
+        self.ledger().confirm_interrupt(point, receipt.as_ref());
+        self.0.response_notify.notify_waiters();
+        Ok(receipt)
     }
 
     /// Switch the model for subsequent generation on this connection.
@@ -365,105 +405,161 @@ impl ClaudeClient {
     }
 }
 
+// This deadline bounds gaps between turns, independently of the optional
+// per-read timeout. An unrelated progress frame must not extend it.
+struct BackgroundWait {
+    ceiling: Option<Duration>,
+    until: Option<Instant>,
+    held_for_agent: bool,
+}
+
+impl BackgroundWait {
+    fn new(ceiling: Option<Duration>) -> Self {
+        Self {
+            ceiling,
+            until: None,
+            held_for_agent: false,
+        }
+    }
+
+    fn allow_late_result(&mut self) {
+        const GRACE: Duration = Duration::from_secs(5);
+        self.until = Some(Instant::now() + self.ceiling.map_or(GRACE, |limit| limit.min(GRACE)));
+    }
+
+    fn observe(&mut self, item: &ObservedOutput, turn_open: bool) {
+        let agent_change = self.held_for_agent != item.agents_running;
+        self.held_for_agent = item.agents_running;
+        if item.agents_running
+            || item.session_state == Some(SessionStateKind::RequiresAction)
+            || item.effect.starts_main_turn
+        {
+            self.until = None;
+        } else if item.effect.is_result || item.effect.session_state_changed || agent_change {
+            if item.session_state == Some(SessionStateKind::Idle)
+                && (turn_open || item.unanswered > 0)
+            {
+                // Some versions emit idle just before the result. It may also
+                // belong to the previous turn while our prompt is queued.
+                self.allow_late_result();
+            } else if turn_open {
+                self.until = None;
+            } else {
+                self.until = self.ceiling.map(|limit| Instant::now() + limit);
+            }
+        }
+    }
+
+    async fn read<T>(&self, read: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+        match self.until {
+            Some(until) => timeout_at(until, read).await.ok().transpose(),
+            None => read.await.map(Some),
+        }
+    }
+}
+
 struct ResponseState<'a> {
     client: &'a ClaudeClient,
     waiting: bool,
     turn_open: bool,
     answered: bool,
     had_own_prompt: bool,
+    clock: BackgroundWait,
+    interrupt_grace: bool,
     done: bool,
 }
 
 impl ResponseState<'_> {
-    fn later_prompt_pending(&self) -> bool {
-        (self.answered || !self.had_own_prompt) && self.client.unanswered_prompts() > 0
+    fn boundary(&self, tasks: &mut TaskState) -> Option<ResponseRead> {
+        let mut ledger = self.client.ledger();
+        if ledger.interrupted_idle() {
+            if !self.interrupt_grace {
+                tasks.finish_interrupted_agents();
+            }
+            if ledger.len() == 0 {
+                ledger.finish_interrupt();
+                return Some(ResponseRead::End);
+            }
+            if !self.interrupt_grace {
+                return Some(ResponseRead::InterruptGrace);
+            }
+        } else if self.interrupt_grace && ledger.len() > 0 {
+            // A new prompt was sent during the late-result window.
+            return Some(ResponseRead::End);
+        }
+        (self.waiting
+            && !self.turn_open
+            && (self.answered || !self.had_own_prompt)
+            && ledger.len() > 0)
+            .then_some(ResponseRead::End)
     }
 
     async fn next(&mut self) -> Result<Option<Message>> {
         let wait = self.client.0.wait;
-        loop {
-            if self.done {
-                return Ok(None);
-            }
-            if wait != Wait::FirstResult
-                && self.waiting
-                && !self.turn_open
-                && self.later_prompt_pending()
-            {
-                self.done = true;
-                return Ok(None);
-            }
-
-            let item = if wait != Wait::FirstResult && self.waiting && !self.turn_open {
-                match self
-                    .client
-                    .next_observed_or_prompt(wait, || self.later_prompt_pending())
-                    .await?
-                {
-                    NextOrPrompt::PromptArrived => {
-                        self.done = true;
+        while !self.done {
+            let read = self
+                .client
+                .read_response(wait, |tasks| self.boundary(tasks));
+            let item = match self.clock.read(read).await? {
+                None | Some(ResponseRead::Eof) if self.interrupt_grace => {
+                    self.client.ledger().finish_interrupt();
+                    return Ok(None);
+                }
+                None | Some(ResponseRead::End) => return Ok(None),
+                Some(ResponseRead::InterruptGrace) => {
+                    self.interrupt_grace = true;
+                    self.clock.allow_late_result();
+                    continue;
+                }
+                Some(ResponseRead::Eof) => {
+                    if self.waiting && !self.turn_open && (self.answered || !self.had_own_prompt) {
                         return Ok(None);
                     }
-                    NextOrPrompt::Eof => {
-                        self.done = true;
-                        if self.answered || !self.had_own_prompt {
-                            return Ok(None);
-                        }
-                        return Err(Error::MissingResult);
-                    }
-                    NextOrPrompt::Item(item) => *item,
+                    return Err(Error::MissingResult);
                 }
-            } else {
-                match self.client.next_observed_with_timeout(wait).await? {
-                    Some(item) => item,
-                    None => {
-                        self.done = true;
-                        return Err(Error::MissingResult);
-                    }
-                }
+                Some(ResponseRead::Item(item)) => *item,
             };
 
-            if wait == Wait::FirstResult {
-                if item.effect.is_result {
-                    self.done = true;
-                }
-                if !item.output.hidden {
-                    return Ok(Some(item.output.message));
-                }
-                continue;
-            }
-
-            if item.effect.is_result {
-                self.answered = self.answered || item.effect.result_answered;
-                self.turn_open = false;
-                let more_prompts = item.unanswered > 0 || item.effect.queued_turns > 0;
-                if (self.answered && more_prompts) || (!item.bg_busy && !more_prompts) {
-                    self.done = true;
-                } else {
-                    self.waiting = true;
-                }
-            } else if item.effect.starts_main_turn {
-                if self.waiting {
-                    self.turn_open = true;
-                }
-            } else if (item.effect.session_state_changed
-                || item.effect.task_settled
-                || item.effect.prompt_lifecycle)
-                && self.waiting
-                && !self.turn_open
-                && !item.bg_busy
-                && (self.answered || item.unanswered == 0)
+            if self.interrupt_grace
+                && (item.effect.is_result
+                    || item.effect.starts_main_turn
+                    || (item.effect.session_state_changed
+                        && item.session_state != Some(SessionStateKind::Idle)))
             {
-                self.done = true;
+                self.interrupt_grace = false;
+                self.clock.until = None;
             }
-
+            if wait == Wait::FirstResult {
+                self.done = item.effect.is_result;
+            } else {
+                if item.effect.is_result {
+                    self.answered |= item.effect.result_answered;
+                    self.turn_open = false;
+                    let more_prompts = item.unanswered > 0 || item.effect.queued_turns > 0;
+                    self.done = (self.answered && more_prompts) || (!item.bg_busy && !more_prompts);
+                    self.waiting = !self.done;
+                } else if item.effect.starts_main_turn {
+                    self.turn_open = self.waiting;
+                } else if (item.effect.session_state_changed
+                    || item.effect.task_settled
+                    || item.effect.prompt_lifecycle)
+                    && self.waiting
+                    && !self.turn_open
+                    && !item.bg_busy
+                    && (self.answered || item.unanswered == 0)
+                {
+                    self.done = true;
+                    self.client.ledger().finish_interrupt();
+                }
+                if self.waiting && !self.interrupt_grace {
+                    self.clock.observe(&item, self.turn_open);
+                }
+            }
             if !item.output.hidden {
                 return Ok(Some(item.output.message));
             }
-            if self.done {
-                return Ok(None);
-            }
         }
+        Ok(None)
     }
 }
 
@@ -538,8 +634,10 @@ impl PrewarmedClient {
     }
 
     pub async fn query(self, input: impl Into<QueryInput>) -> Result<MessageStream<'static>> {
+        let client = self.0;
         let mut state = Query {
-            client: self.0,
+            clock: BackgroundWait::new(client.0.background_ceiling),
+            client,
             input: None,
             started: false,
             waits_without_prompt: false,
@@ -549,7 +647,6 @@ impl PrewarmedClient {
             queued_turns: 0,
             session_state: None,
             closing: false,
-            drain_on_close: false,
         };
         match input.into() {
             QueryInput::Single(message) => state.send(message).await?,
@@ -567,6 +664,7 @@ impl PrewarmedClient {
 const MAX_PENDING_PROMPTS: usize = 64;
 
 struct Query {
+    clock: BackgroundWait,
     client: ClaudeClient,
     input: Option<BoxStream<'static, Result<UserMessage>>>,
     started: bool,
@@ -577,7 +675,6 @@ struct Query {
     queued_turns: u64,
     session_state: Option<SessionStateKind>,
     closing: bool,
-    drain_on_close: bool,
 }
 
 impl Query {
@@ -661,22 +758,10 @@ impl Query {
     async fn next(&mut self) -> Result<Option<Message>> {
         loop {
             if self.closing {
-                self.client.close().await?;
-                return Ok(None);
+                // EOF can still flush mirror diagnostics or a final CLI error.
+                return self.client.next_message().await.transpose();
             }
             let wait = self.effective_wait();
-            if self.drain_on_close {
-                match self.client.next_observed(wait).await {
-                    Some(Ok(item)) => {
-                        if !item.output.hidden {
-                            return Ok(Some(item.output.message));
-                        }
-                        continue;
-                    }
-                    Some(Err(err)) => return Err(err),
-                    None => return Ok(None),
-                }
-            }
 
             let expecting = self.expecting_output();
             let item = if let Some(input) = &mut self.input {
@@ -692,7 +777,7 @@ impl Query {
                                         self.waits_without_prompt = true;
                                     } else {
                                         self.client.control().transport.begin_close();
-                                        self.drain_on_close = true;
+                                        self.closing = true;
                                     }
                                 } else if self.can_close() {
                                     self.client.control().transport.begin_close();
@@ -713,7 +798,20 @@ impl Query {
                     },
                 }
             } else {
-                match Self::read_next(&self.client, wait, true).await? {
+                let read = Self::read_next(&self.client, wait, true);
+                let next = if self.client.unanswered_prompts() == 0 {
+                    let Some(next) = self.clock.read(read).await? else {
+                        // No further input or outstanding prompt. Drain any
+                        // final frames and propagate errors during shutdown.
+                        self.client.control().transport.begin_close();
+                        self.closing = true;
+                        continue;
+                    };
+                    next
+                } else {
+                    read.await?
+                };
+                match next {
                     Some(item) => item,
                     None => {
                         if self.client.unanswered_prompts() == 0
@@ -740,6 +838,9 @@ impl Query {
                 && self.session_state == Some(SessionStateKind::Idle)
             {
                 self.queued_turns = 0;
+            }
+            if self.saw_result && wait != Wait::FirstResult {
+                self.clock.observe(&item, self.turn_open);
             }
 
             if self.can_close() {

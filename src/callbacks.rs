@@ -21,6 +21,26 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A blocking dialog declared by the host. Payloads are specific to each kind.
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct UserDialogRequest {
+    /// Stable across redeliveries, including after reconnecting.
+    pub request_id: String,
+    pub dialog_kind: String,
+    pub payload: Map<String, Value>,
+    pub tool_use_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A user's choice. Cancellation explicitly dismisses a dialog for all hosts.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(tag = "behavior", rename_all = "snake_case")]
+pub enum UserDialogResult {
+    Completed { result: Value },
+    Cancelled,
+}
+
 /// Incoming control request for tool permission checks (`subtype = "can_use_tool"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolPermissionRequest {

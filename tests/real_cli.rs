@@ -76,6 +76,19 @@ async fn handshake_and_controls() -> TestResult {
     let init = client.initialize_response();
     assert!(init["commands"].is_array());
     assert!(init["models"].is_array());
+    assert_eq!(
+        client.supported_models()?.len(),
+        init["models"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        client.supported_commands()?.len(),
+        init["commands"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        client.supported_agents()?.len(),
+        init["agents"].as_array().unwrap().len()
+    );
+    assert!(client.account_info()?.is_some());
     assert_eq!(init["hooks_applied"].as_bool(), Some(true));
     let mode = client.set_permission_mode(PermissionMode::Plan).await?;
     assert_eq!(mode, Some(PermissionMode::Plan));
@@ -784,6 +797,77 @@ async fn local_verbatim_prompt_and_session_idle() -> TestResult {
             }
         }
         assert_eq!(results, [Some("kept".to_owned())]);
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
+async fn local_reconnect_preserves_history_and_prompt_blocks() -> TestResult {
+    use claude_agent_sdk::{SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SandboxSettings};
+
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("policy.json"),
+        r#"{"permissions":{"deny":["Bash"]}}"#,
+    )?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .no_session_persistence(false)
+        .tools(Vec::<String>::new())
+        .settings_file("policy.json")
+        .sandbox(SandboxSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .system_prompt_blocks([
+            "shared-prefix",
+            SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+            "session-suffix",
+        ])
+        .build();
+    let model = support::serve(listener, 2, |step, body| {
+        let system = body["system"].to_string();
+        assert!(system.contains("shared-prefix") && system.contains("session-suffix"));
+        assert!(!system.contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
+        let history = body["messages"].to_string();
+        assert_eq!(history.matches("first-question").count(), 1);
+        if step == 0 {
+            Reply::Text("first-answer")
+        } else {
+            assert!(history.contains("first-answer") && history.contains("next-question"));
+            Reply::Text("next-answer")
+        }
+    });
+    let verify = async {
+        let mut client = ClaudeClient::connect(options).await?;
+        let mut id = None;
+        for (prompt, answer) in [
+            ("first-question", "first-answer"),
+            ("next-question", "next-answer"),
+        ] {
+            if id.is_some() {
+                client = client.reconnect().await?;
+            }
+            assert_eq!(client.initialize_response()["settings_applied"], true);
+            client.send_message(prompt).await?;
+            let mut turn = client.receive_response();
+            let mut seen = false;
+            while let Some(message) = turn.next().await {
+                if let Message::Result(result) = message? {
+                    assert!(!result.is_error);
+                    assert_eq!(result.result.as_deref(), Some(answer));
+                    assert_eq!(
+                        id.get_or_insert_with(|| result.session_id.clone()),
+                        &result.session_id
+                    );
+                    seen = true;
+                }
+            }
+            assert!(seen);
+            client.close().await?;
+        }
         Ok(())
     };
     run_fixture(model, verify).await

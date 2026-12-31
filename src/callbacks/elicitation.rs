@@ -74,6 +74,11 @@ pub struct ElicitationRequest {
 }
 
 impl ElicitationRequest {
+    /// The outer control request ID, stable across redeliveries.
+    pub fn request_id(&self) -> Option<&str> {
+        self.extra.get("request_id").and_then(Value::as_str)
+    }
+
     /// Returns the name of the MCP server requesting elicitation.
     pub fn server_name(&self) -> &str {
         &self.mcp_server_name

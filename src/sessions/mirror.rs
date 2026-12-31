@@ -35,11 +35,11 @@ type MirrorErrorCallback = Arc<dyn Fn(SessionMirrorError) + Send + Sync>;
 /// Failure policy for live `transcript_mirror` writes to an [`ExternalSessionStore`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionMirrorMode {
-    /// Fail the session on the first mirror write error or timeout (default).
-    #[default]
+    /// Fail the session on the first mirror write error or timeout.
     Strict,
-    /// Retry idempotent non-timeout failures with bounded backoff, then drop the
-    /// failed batch, emit a [`SessionMirrorError`] event, and let the session continue.
+    /// Retry non-timeout failures per key, including entries without UUIDs.
+    /// Report exhausted writes via [`SessionMirrorError`] and continue the session.
+    #[default]
     BestEffort,
 }
 
@@ -47,11 +47,11 @@ pub enum SessionMirrorMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionMirrorFlushMode {
     /// Start writing as soon as a frame arrives and coalesce frames queued while
-    /// a write is in flight (default).
-    #[default]
+    /// a write is in flight.
     Eager,
-    /// Buffer frames until a turn result, EOF, or the pending entry/byte
+    /// Buffer frames until a turn result, idle state, EOF, or the pending entry/byte
     /// thresholds are exceeded.
+    #[default]
     Batched,
 }
 
@@ -66,7 +66,7 @@ pub struct SessionMirrorError {
     pub dropped_entries: usize,
     /// Total write attempts performed before giving up.
     pub attempts: usize,
-    /// Whether every entry in the failed batch had a non-empty `uuid` and was retryable.
+    /// Whether every entry had a non-empty `uuid` for adapter-side deduplication.
     pub idempotent: bool,
     /// Whether the failure was a timeout (timeouts are never retried).
     pub timed_out: bool,
@@ -122,8 +122,8 @@ pub struct SessionMirrorOptions {
 impl Default for SessionMirrorOptions {
     fn default() -> Self {
         Self {
-            mode: SessionMirrorMode::Strict,
-            flush_mode: SessionMirrorFlushMode::Eager,
+            mode: SessionMirrorMode::default(),
+            flush_mode: SessionMirrorFlushMode::default(),
             load_timeout: None,
             write_timeout: None,
             max_pending_entries: DEFAULT_MAX_PENDING_ENTRIES,
@@ -156,13 +156,13 @@ impl SessionMirrorOptions {
         Self::default()
     }
 
-    /// Choose strict fail-closed mirroring (default) or best-effort mirroring.
+    /// Choose best-effort mirroring (default) or strict fail-closed mirroring.
     pub fn mode(mut self, mode: SessionMirrorMode) -> Self {
         self.mode = mode;
         self
     }
 
-    /// Choose eager (default) or batched mirror flushing.
+    /// Choose batched (default) or eager mirror flushing.
     pub fn flush_mode(mut self, mode: SessionMirrorFlushMode) -> Self {
         self.flush_mode = mode;
         self
@@ -196,14 +196,14 @@ impl SessionMirrorOptions {
         self
     }
 
-    /// Maximum attempts for idempotent non-timeout failures in
+    /// Maximum attempts per key for non-timeout failures in
     /// [`SessionMirrorMode::BestEffort`] mode. Defaults to 3.
     pub fn retry_max_attempts(mut self, attempts: usize) -> Self {
         self.retry_max_attempts = attempts;
         self
     }
 
-    /// Delay schedule between retries for idempotent non-timeout failures in
+    /// Delay schedule between retries for non-timeout failures in
     /// [`SessionMirrorMode::BestEffort`] mode. Defaults to 200ms then 800ms.
     pub fn retry_backoff(mut self, backoff: impl IntoIterator<Item = Duration>) -> Self {
         self.retry_backoff = backoff.into_iter().collect();
@@ -247,23 +247,6 @@ impl SessionMirrorOptions {
     }
 }
 
-enum WriteOutcome {
-    Ok,
-    Failed {
-        error: Error,
-        attempts: usize,
-        timed_out: bool,
-    },
-}
-
-struct InFlight {
-    operation: &'static str,
-    keys: Vec<SessionKey>,
-    entry_count: usize,
-    idempotent: bool,
-    future: BoxFuture<'static, WriteOutcome>,
-}
-
 /// One write in flight at a time, coalescing queued frames into a batch when
 /// the backend is busy or buffering in batched mode. Polling the same future
 /// after a select! cancellation preserves the write, retry state, and deadline.
@@ -275,7 +258,7 @@ pub(crate) struct SessionMirror {
     project_key: String,
     write_timeout: Duration,
     config: SessionMirrorOptions,
-    pending: Option<InFlight>,
+    pending: Option<BoxFuture<'static, Vec<SessionMirrorError>>>,
     queued: Vec<SessionAppendBatch>,
     queued_frames: usize,
     queued_entries: usize,
@@ -401,13 +384,10 @@ impl SessionMirror {
     }
 
     pub async fn drive_background(&mut self) -> Result<Vec<SessionMirrorError>> {
-        let mut errors = Vec::new();
         if self.pending.is_none() && self.should_start_background() {
             self.start_queued();
         }
-        if let Some(error) = self.await_pending().await? {
-            errors.push(error);
-        }
+        let errors = self.await_pending().await?;
         if self.pending.is_none() && self.should_start_background() {
             self.start_queued();
         }
@@ -417,9 +397,7 @@ impl SessionMirror {
     pub async fn flush(&mut self) -> Result<Vec<SessionMirrorError>> {
         let mut errors = Vec::new();
         loop {
-            if let Some(error) = self.await_pending().await? {
-                errors.push(error);
-            }
+            errors.extend(self.await_pending().await?);
             if !self.start_queued() {
                 return Ok(errors);
             }
@@ -483,42 +461,24 @@ impl SessionMirror {
         self.queued_bytes = 0;
     }
 
-    async fn await_pending(&mut self) -> Result<Option<SessionMirrorError>> {
+    async fn await_pending(&mut self) -> Result<Vec<SessionMirrorError>> {
         let Some(pending) = &mut self.pending else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let outcome = pending.future.as_mut().await;
-        let finished = self.pending.take().expect("in-flight mirror write");
-        match outcome {
-            WriteOutcome::Ok => Ok(None),
-            WriteOutcome::Failed {
-                error,
-                attempts,
-                timed_out,
-            } => {
-                let event = SessionMirrorError {
-                    operation: finished.operation,
-                    keys: finished.keys,
-                    dropped_entries: finished.entry_count,
-                    attempts,
-                    idempotent: finished.idempotent,
-                    timed_out,
-                    error,
-                };
-                if let Some(callback) = &self.config.on_error {
-                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        callback(event.clone());
-                    }));
-                }
-                match self.config.mode {
-                    SessionMirrorMode::Strict => {
-                        self.clear_queued();
-                        Err(event.error)
-                    }
-                    SessionMirrorMode::BestEffort => Ok(Some(event)),
-                }
+        let errors = pending.await;
+        self.pending = None;
+        if let Some(callback) = &self.config.on_error {
+            for event in &errors {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| callback(event.clone())));
             }
         }
+        if self.config.mode == SessionMirrorMode::Strict
+            && let Some(event) = errors.first()
+        {
+            self.clear_queued();
+            return Err(event.error.clone());
+        }
+        Ok(errors)
     }
 
     fn start_queued(&mut self) -> bool {
@@ -533,38 +493,27 @@ impl SessionMirror {
             return false;
         }
 
-        let keys: Vec<SessionKey> = batches.iter().map(|b| b.key.clone()).collect();
-        let entry_count: usize = batches.iter().map(|b| b.entries.len()).sum();
-        let idempotent = is_idempotent_batches(&batches);
         let store = self.store.clone();
         let timeout = self.write_timeout;
-        let max_attempts = if self.config.mode == SessionMirrorMode::BestEffort && idempotent {
-            self.config.retry_max_attempts.max(1)
-        } else {
-            1
+        // A sequential append_batch may already have committed earlier keys.
+        // Retry each key independently so those writes are never replayed and
+        // one failed key does not prevent another transcript from being saved.
+        let (chunk_size, max_attempts) = match self.config.mode {
+            SessionMirrorMode::Strict => (batches.len(), 1),
+            SessionMirrorMode::BestEffort => (1, self.config.retry_max_attempts),
         };
         let backoff = self.config.retry_backoff.clone();
-
-        let operation = if batches.len() == 1 {
-            "append"
-        } else {
-            "append_batch"
-        };
-        self.pending = Some(InFlight {
-            operation,
-            keys,
-            entry_count,
-            idempotent,
-            future: Box::pin(async move {
-                execute_with_retry(operation, timeout, max_attempts, backoff, || async {
-                    match batches.as_slice() {
-                        [batch] => store.append(&batch.key, &batch.entries).await,
-                        _ => store.append_batch(&batches).await,
-                    }
-                })
-                .await
-            }),
-        });
+        self.pending = Some(Box::pin(async move {
+            let mut errors = Vec::new();
+            for chunk in batches.chunks(chunk_size) {
+                if let Err(event) =
+                    append_with_retry(store.as_ref(), chunk, timeout, max_attempts, &backoff).await
+                {
+                    errors.push(event);
+                }
+            }
+            errors
+        }));
         true
     }
 
@@ -722,36 +671,51 @@ fn is_idempotent_batches(batches: &[SessionAppendBatch]) -> bool {
         .all(|batch| batch.entries.iter().all(is_idempotent_entry))
 }
 
-async fn execute_with_retry<F, Fut>(
-    operation: &'static str,
+async fn append_with_retry(
+    store: &dyn ExternalSessionStore,
+    batches: &[SessionAppendBatch],
     timeout: Duration,
     max_attempts: usize,
-    backoff: Vec<Duration>,
-    mut run: F,
-) -> WriteOutcome
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let limit = max_attempts.max(1);
-    for attempt in 1..=limit {
+    backoff: &[Duration],
+) -> std::result::Result<(), SessionMirrorError> {
+    let operation = if batches.len() == 1 {
+        "append"
+    } else {
+        "append_batch"
+    };
+    for attempt in 1..=max_attempts {
         if attempt > 1
             && let Some(&delay) = backoff.get(attempt - 2).or_else(|| backoff.last())
             && !delay.is_zero()
         {
             tokio::time::sleep(delay).await;
         }
-        match call_store(operation, Some(timeout), run()).await {
-            Ok(()) => return WriteOutcome::Ok,
+        let mut io_timed_out = false;
+        let write = async {
+            let result = match batches {
+                [batch] => store.append(&batch.key, &batch.entries).await,
+                _ => store.append_batch(batches).await,
+            };
+            // call_store redacts backend I/O errors, including their kind.
+            io_timed_out =
+                matches!(&result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut);
+            result
+        };
+        match call_store(operation, Some(timeout), write).await {
+            Ok(()) => return Ok(()),
             Err(error) => {
-                let timed_out = matches!(error, Error::Timeout { .. });
+                let timed_out = io_timed_out || matches!(error, Error::Timeout { .. });
                 // Never retry timeouts: the in-flight call may still commit in the backend.
-                if timed_out || attempt == limit {
-                    return WriteOutcome::Failed {
+                if timed_out || attempt == max_attempts {
+                    return Err(SessionMirrorError {
+                        operation,
+                        keys: batches.iter().map(|b| b.key.clone()).collect(),
+                        dropped_entries: batches.iter().map(|b| b.entries.len()).sum(),
+                        idempotent: is_idempotent_batches(batches),
                         error,
                         attempts: attempt,
                         timed_out,
-                    };
+                    });
                 }
             }
         }
@@ -1036,8 +1000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn best_effort_retries_idempotent_batches_but_skips_retry_for_non_idempotent_and_timeout()
-    {
+    async fn default_mirroring_retries_with_or_without_uuids_but_never_after_timeout() {
         let dir = tempfile::tempdir().unwrap();
         // Idempotent batch succeeds on the 3rd attempt.
         let store = Arc::new(FlakyStore {
@@ -1049,9 +1012,7 @@ mod tests {
         let (mut mirror, file) = make_mirror(
             dir.path(),
             store.clone(),
-            SessionMirrorOptions::new()
-                .mode(SessionMirrorMode::BestEffort)
-                .retry_backoff([Duration::ZERO, Duration::ZERO]),
+            SessionMirrorOptions::new().retry_backoff([Duration::ZERO, Duration::ZERO]),
         );
         mirror
             .enqueue(json!({"filePath": file, "entries": [{"uuid": "u1"}, {"uuid": "u2"}]}))
@@ -1061,7 +1022,7 @@ mod tests {
         assert!(errors.is_empty());
         assert_eq!(store.attempts.load(Ordering::SeqCst), 3);
 
-        // Non-idempotent batch (UUID-less entry) must NOT retry.
+        // UUID-less entries are retried, with one diagnostic after exhaustion.
         let non_idem_store = Arc::new(FlakyStore {
             inner: InMemorySessionStore::new(),
             fail_first: AtomicUsize::new(5),
@@ -1074,7 +1035,6 @@ mod tests {
             dir.path(),
             non_idem_store.clone(),
             SessionMirrorOptions::new()
-                .mode(SessionMirrorMode::BestEffort)
                 .retry_backoff([Duration::ZERO, Duration::ZERO])
                 .on_error(move |err| {
                     seen_cb.lock().unwrap().push(err);
@@ -1086,9 +1046,9 @@ mod tests {
             .await
             .unwrap();
         let errors = mirror.flush().await.unwrap();
-        assert_eq!(non_idem_store.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(non_idem_store.attempts.load(Ordering::SeqCst), 3);
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].attempts, 1);
+        assert_eq!(errors[0].attempts, 3);
         assert!(!errors[0].idempotent);
         assert!(!errors[0].timed_out);
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -1104,7 +1064,6 @@ mod tests {
             dir.path(),
             stalled_store.clone(),
             SessionMirrorOptions::new()
-                .mode(SessionMirrorMode::BestEffort)
                 .write_timeout(Duration::from_millis(40))
                 .retry_backoff([Duration::ZERO, Duration::ZERO]),
         );
@@ -1120,6 +1079,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_timeouts_are_redacted_and_do_not_replay_or_block_other_keys() {
+        struct TimeoutStore(InMemorySessionStore);
+        impl ExternalSessionStore for TimeoutStore {
+            fn append<'a>(
+                &'a self,
+                key: &'a SessionKey,
+                entries: &'a [Value],
+            ) -> StoreFuture<'a, ()> {
+                Box::pin(async move {
+                    match key.agent_id()? {
+                        Some("io") => {
+                            Err(io::Error::new(io::ErrorKind::TimedOut, "private").into())
+                        }
+                        Some("sdk") => Err(Error::Timeout {
+                            operation: "private",
+                            duration: Duration::from_secs(2),
+                        }),
+                        _ => self.0.append(key, entries).await,
+                    }
+                })
+            }
+
+            fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+                self.0.load(key)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TimeoutStore(InMemorySessionStore::new()));
+        let (mut mirror, file) = make_mirror(
+            dir.path(),
+            store.clone(),
+            SessionMirrorOptions::new().retry_backoff([Duration::ZERO]),
+        );
+        let agents = file.with_extension("").join("subagents");
+        let tag = json!({"type":"tag","tag":"version"});
+        for path in [
+            file,
+            agents.join("agent-io.jsonl"),
+            agents.join("agent-sdk.jsonl"),
+            agents.join("agent-ok.jsonl"),
+        ] {
+            mirror
+                .enqueue(json!({"filePath":path,"entries":[tag]}))
+                .await
+                .unwrap();
+        }
+        let errors = mirror.flush().await.unwrap();
+        assert_eq!(errors.len(), 2);
+        for event in &errors {
+            assert!(event.timed_out);
+            assert_eq!(event.attempts, 1);
+            assert!(!format!("{event:?}").contains("private"));
+        }
+        let main = SessionKey::new(dir.path(), ID_1).unwrap();
+        for key in [&main, &main.with_subagent("ok").unwrap()] {
+            assert_eq!(
+                store.load(key).await.unwrap().unwrap(),
+                std::slice::from_ref(&tag)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_mirroring_propagates_the_first_failure_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FlakyStore {
+            inner: InMemorySessionStore::new(),
+            fail_first: AtomicUsize::new(1),
+            attempts: AtomicUsize::new(0),
+            stall: false,
+        });
+        let (mut mirror, file) = make_mirror(
+            dir.path(),
+            store.clone(),
+            SessionMirrorOptions::new().mode(SessionMirrorMode::Strict),
+        );
+        mirror
+            .enqueue(json!({"filePath": file, "entries": [{"uuid":"u1"}]}))
+            .await
+            .unwrap();
+        assert!(matches!(
+            mirror.flush().await,
+            Err(Error::SessionStore {
+                operation: "append"
+            })
+        ));
+        assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn batched_flush_defers_until_threshold_or_explicit_flush() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FlakyStore {
@@ -1131,9 +1180,7 @@ mod tests {
         let (mut mirror, file) = make_mirror(
             dir.path(),
             store.clone(),
-            SessionMirrorOptions::new()
-                .flush_mode(SessionMirrorFlushMode::Batched)
-                .max_pending_entries(2),
+            SessionMirrorOptions::new().max_pending_entries(2),
         );
         mirror
             .enqueue(json!({"filePath": file, "entries": [{"uuid": "1"}]}))

@@ -144,6 +144,9 @@ pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
 /// Storage adapter for raw CLI transcript entries. Append each batch in order,
 /// deduplicate UUIDs and retain all UUID-less records, including titles and tags.
+/// By default live mirroring retries non-timeout append failures per key, even
+/// for UUID-less records. Use atomic appends to avoid duplicating metadata on a
+/// partial write. Return [`Error::Timeout`] if a write may still be in flight.
 /// Implementations must isolate projects and protect stored transcripts as sensitive data.
 pub trait ExternalSessionStore: Send + Sync {
     fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()>;
@@ -152,6 +155,8 @@ pub trait ExternalSessionStore: Send + Sync {
     /// Append multiple key/entries batches in order. Backends with native batch
     /// or transaction support can override this to perform a single round-trip.
     /// The default implementation calls [`Self::append`] sequentially.
+    /// Strict mirroring uses this for multiple keys. Best-effort mirroring
+    /// calls [`Self::append`] separately so failures are isolated by key.
     fn append_batch<'a>(&'a self, batches: &'a [SessionAppendBatch]) -> StoreFuture<'a, ()> {
         Box::pin(async move {
             for batch in batches {

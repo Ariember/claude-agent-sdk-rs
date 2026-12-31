@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    ClaudeOptions, ClaudeOptionsBuilder, SandboxSettings, sandbox::settings_json_with_home,
+    ClaudeOptions, ClaudeOptionsBuilder, SandboxSettings, SystemPrompt,
+    sandbox::settings_json_with_home, settings_file,
 };
 use crate::{AgentDefinition, Error, Result};
 
@@ -31,7 +32,9 @@ impl SettingSource {
     }
 }
 
-/// Delivery of inline settings and managed policy. File paths always use argv.
+/// Delivery of inline settings and managed policy. An unmerged file is always
+/// passed as a path. When merging a file with sandbox rules, the default is
+/// [`Initialize`](Self::Initialize) to keep file contents off the command line.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsDelivery {
     /// Compatible with older CLIs. Never put secrets on the command line.
@@ -59,7 +62,7 @@ pub(crate) struct Extensions {
     settings: Option<Value>,
     settings_file: Option<PathBuf>,
     managed_settings: Option<Value>,
-    delivery: SettingsDelivery,
+    delivery: Option<SettingsDelivery>,
     pub exclude_dynamic_sections: Option<bool>,
     system_prompt_snapshot: Option<bool>,
     sandbox: Option<SandboxSettings>,
@@ -93,16 +96,10 @@ pub(crate) fn validate_skill(name: &str) -> Result<()> {
 
 impl Extensions {
     fn settings_json(&self, options: &ClaudeOptions) -> Result<Option<Value>> {
-        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = options
-            .child_env(variable)
-            .filter(|path| !path.is_empty())
-            .or_else(|| std::env::home_dir().map(PathBuf::into_os_string))
-            .unwrap_or_else(|| "~".into());
         settings_json_with_home(
             self.settings.as_ref(),
             self.sandbox.as_ref(),
-            &home.to_string_lossy(),
+            &options.sandbox_home(),
         )
     }
 
@@ -130,9 +127,9 @@ impl Extensions {
             }
         }
         if let Some(path) = &self.settings_file {
-            if self.settings.is_some() || self.sandbox.is_some() {
+            if self.settings.is_some() {
                 return Err(Error::InvalidOption(
-                    "settings_file conflicts with inline settings or sandbox",
+                    "settings_file conflicts with inline settings",
                 ));
             }
             if path.to_str().is_none_or(|s| {
@@ -187,6 +184,9 @@ impl Extensions {
 
     pub(crate) fn initialize_fields(&self, options: &ClaudeOptions) -> Result<Map<String, Value>> {
         let mut fields = Map::new();
+        if let Some(SystemPrompt::Blocks(blocks)) = &options.system_prompt {
+            fields.insert("systemPrompt".into(), json!(blocks));
+        }
         if !self.agents.is_empty() {
             fields.insert("agents".into(), serde_json::to_value(&self.agents)?);
         }
@@ -205,7 +205,7 @@ impl Extensions {
                 fields.insert(key.into(), value.into());
             }
         }
-        if self.delivery == SettingsDelivery::Initialize {
+        if self.delivery == Some(SettingsDelivery::Initialize) {
             if let Some(settings) = self.settings_json(options)? {
                 fields.insert("settings".into(), settings);
             }
@@ -243,7 +243,7 @@ impl Extensions {
                 args.push(format!("{flag}={}", path.display()));
             }
         }
-        if self.delivery == SettingsDelivery::Initialize
+        if self.delivery == Some(SettingsDelivery::Initialize)
             && (self.settings.is_some()
                 || self.sandbox.is_some()
                 || self.managed_settings.is_some())
@@ -253,7 +253,7 @@ impl Extensions {
         if let Some(path) = &self.settings_file {
             args.push(format!("--settings={}", path.display()));
         } else if self.settings.is_some() || self.sandbox.is_some() {
-            match self.delivery {
+            match self.delivery.unwrap_or_default() {
                 SettingsDelivery::Initialize => args.push("--initialize-fields=settings".into()),
                 SettingsDelivery::Argv => {
                     let settings = self
@@ -265,7 +265,7 @@ impl Extensions {
             }
         }
         if let Some(settings) = &self.managed_settings {
-            args.push(match self.delivery {
+            args.push(match self.delivery.unwrap_or_default() {
                 SettingsDelivery::Initialize => "--managed-settings-in-initialize".into(),
                 SettingsDelivery::Argv => format!("--managed-settings={settings}"),
             });
@@ -298,6 +298,38 @@ impl Extensions {
 }
 
 impl ClaudeOptions {
+    fn sandbox_home(&self) -> String {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        self.child_env(variable)
+            .filter(|path| !path.is_empty())
+            .or_else(|| std::env::home_dir().map(PathBuf::into_os_string))
+            .unwrap_or_else(|| "~".into())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Prepare the file once so argv, initialize and reinitialization all
+    /// reflect the same policy even if the source changes during launch.
+    pub(crate) fn prepare_settings(&mut self) -> Result<()> {
+        let (Some(path), Some(sandbox)) =
+            (&self.extensions.settings_file, &self.extensions.sandbox)
+        else {
+            return Ok(());
+        };
+        let (base, file) = settings_file::read(self, path, sandbox)?;
+        let mut settings =
+            settings_json_with_home(Some(&base), Some(sandbox), &self.sandbox_home())?
+                .expect("merged settings");
+        settings_file::protect(self, &mut settings, &file)?;
+        self.extensions.settings = Some(settings);
+        self.extensions.settings_file = None;
+        self.extensions.sandbox = None;
+        self.extensions
+            .delivery
+            .get_or_insert(SettingsDelivery::Initialize);
+        Ok(())
+    }
+
     pub(crate) fn validate_parallel_run(&self) -> Result<()> {
         self.validate()?;
         if self.session_id.is_some() || self.resume.is_some() || self.continue_conversation {
@@ -380,8 +412,9 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Load a CLI settings file, relative to the CLI cwd. Mutually exclusive
-    /// with inline settings and typed sandbox overrides.
+    /// Load a CLI settings file relative to the CLI cwd. Mutually exclusive
+    /// with inline settings. When used with `sandbox`, the SDK reads the file
+    /// and sends merged settings over stdin unless delivery is explicit.
     pub fn settings_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.0.extensions.settings_file = Some(path.into());
         self
@@ -394,7 +427,7 @@ impl ClaudeOptionsBuilder {
     }
 
     pub fn settings_delivery(mut self, delivery: SettingsDelivery) -> Self {
-        self.0.extensions.delivery = delivery;
+        self.0.extensions.delivery = Some(delivery);
         self
     }
 
@@ -410,7 +443,7 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Merge typed sandbox rules over inline settings.
+    /// Merge typed sandbox rules over inline settings or a settings file.
     pub fn sandbox(mut self, sandbox: SandboxSettings) -> Self {
         self.0.extensions.sandbox = Some(sandbox);
         self

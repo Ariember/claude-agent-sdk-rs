@@ -17,8 +17,8 @@ mod transport;
 pub use agents::*;
 pub use callbacks::*;
 pub use client::{
-    ClaimOptions, ClaudeClient, InterruptReceipt, MessageStream, PrewarmedClient, QueryInput,
-    SpareProcess, prewarm, prewarm_spare, query, query_stream,
+    AccountInfo, ClaimOptions, ClaudeClient, InterruptReceipt, MessageStream, ModelInfo,
+    PrewarmedClient, QueryInput, SpareProcess, prewarm, prewarm_spare, query, query_stream,
 };
 pub use error::{ControlError, Error, Result};
 pub use mcp::{
@@ -27,11 +27,12 @@ pub use mcp::{
 };
 pub use message::*;
 pub use options::{
-    ClaudeOptions, ClaudeOptionsBuilder, Effort, HookFailure, PermissionMode, SandboxAwsPair,
-    SandboxCredentialDecode, SandboxCredentialEnvVarEntry, SandboxCredentialFileEntry,
-    SandboxCredentialMode, SandboxCredentialsConfig, SandboxCredentialsPreset,
-    SandboxExtractNoMatch, SandboxFilesystemConfig, SandboxIgnoreViolations, SandboxNetworkConfig,
-    SandboxRipgrep, SandboxRipgrepConfig, SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy,
+    ClaudeOptions, ClaudeOptionsBuilder, Effort, HookFailure, PermissionMode,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SandboxAwsPair, SandboxCredentialDecode,
+    SandboxCredentialEnvVarEntry, SandboxCredentialFileEntry, SandboxCredentialMode,
+    SandboxCredentialsConfig, SandboxCredentialsPreset, SandboxExtractNoMatch,
+    SandboxFilesystemConfig, SandboxIgnoreViolations, SandboxNetworkConfig, SandboxRipgrep,
+    SandboxRipgrepConfig, SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy,
     SandboxTlsTerminateConfig, SettingSource, SettingsDelivery, ThinkingConfig, ThinkingDisplay,
 };
 pub use runtime::*;

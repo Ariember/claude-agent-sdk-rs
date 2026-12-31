@@ -938,3 +938,281 @@ async fn list_background_tasks_excludes_foreground_task_started() {
     client.close().await.unwrap();
     timeout(LIMIT, peer_done).await.unwrap().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_between_turns_accepts_idle_once_even_before_ack() {
+    for (idle_first, drain_first) in [(true, true), (false, true), (false, false)] {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let id = peer.read_frame().await.unwrap()["uuid"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            peer.write_frame(&hidden_state("running")).await;
+            peer.write_frame(&json!({
+                "type":"system","subtype":"task_started","task_id":"silent-stop","task_type":"local_agent"
+            })).await;
+            peer.write_frame(&result_frame("first", &[&id])).await;
+            let request = peer.read_frame().await.unwrap();
+            assert_eq!(request["request"]["subtype"], "interrupt");
+            if idle_first {
+                peer.write_frame(&hidden_state("idle")).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            peer.write_frame(&json!({"type":"control_response","response":{
+                "subtype":"success","request_id":request["request_id"],"response":{}
+            }}))
+            .await;
+            if !idle_first {
+                peer.write_frame(&hidden_state("idle")).await;
+            }
+            let next = peer.read_frame().await.unwrap();
+            peer.write_frame(&result_frame("second", &[next["uuid"].as_str().unwrap()]))
+                .await;
+            assert!(peer.read_frame().await.is_none());
+        });
+        let client = ClaudeClient::connect(
+            ClaudeOptions::builder()
+                .custom_transport(transport)
+                .wait_for_background_agents(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+        client.send_message("first").await.unwrap();
+        let mut first = client.receive_response();
+        assert!(
+            matches!(first.next().await, Some(Ok(Message::System(s))) if s.subtype == "task_started")
+        );
+        assert_eq!(first.next().await.unwrap().unwrap().text(), Some("first"));
+        drop(first);
+        if drain_first {
+            let mut drain = client.receive_response();
+            let (ack, idle) = timeout(LIMIT, async {
+                tokio::join!(client.interrupt(), drain.next())
+            })
+            .await
+            .unwrap();
+            ack.unwrap();
+            assert!(idle.is_none());
+        } else {
+            client.interrupt().await.unwrap();
+        }
+        client.send_message("second").await.unwrap();
+        let mut second = client.receive_response();
+        assert_eq!(second.next().await.unwrap().unwrap().text(), Some("second"));
+        assert!(timeout(LIMIT, second.next()).await.unwrap().is_none());
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_prompt_allows_late_result_and_respects_queue_receipt() {
+    for (queued, late_result) in [(false, false), (false, true), (true, true)] {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let prompt = peer.read_frame().await.unwrap();
+            let id = prompt["uuid"].as_str().unwrap();
+            let request = peer.read_frame().await.unwrap();
+            let survivors = if queued { vec![id] } else { vec![] };
+            peer.write_frame(&json!({"type":"control_response","response":{
+                "subtype":"success","request_id":request["request_id"],"response":{"still_queued":survivors}
+            }})).await;
+            peer.write_frame(&hidden_state("idle")).await;
+            if late_result {
+                tokio::time::sleep(Duration::from_secs(if queued { 7 } else { 1 })).await;
+                peer.write_frame(&result_frame("late", &[id])).await;
+            }
+            assert!(peer.read_frame().await.is_none());
+        });
+        let client =
+            ClaudeClient::connect(ClaudeOptions::builder().custom_transport(transport).build())
+                .await
+                .unwrap();
+        client.send_message("work").await.unwrap();
+        client.interrupt().await.unwrap();
+        let mut response = client.receive_response();
+        let first = timeout(Duration::from_secs(8), response.next())
+            .await
+            .unwrap();
+        if late_result {
+            assert_eq!(first.unwrap().unwrap().text(), Some("late"));
+            assert!(response.next().await.is_none());
+        } else {
+            assert!(first.is_none());
+        }
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ceiling_pauses_during_agent_decision_and_turn_then_bounds_idle_grace() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let prompt = peer.read_frame().await.unwrap();
+        peer.write_frame(&hidden_state("running")).await;
+        peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+            .await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        peer.write_frame(&json!({"type":"system","subtype":"task_started","task_id":"ag","task_type":"local_agent"})).await;
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        peer.write_frame(&json!({"type":"system","subtype":"task_notification","task_id":"ag","status":"completed"})).await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        peer.write_frame(&hidden_state("requires_action")).await;
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        peer.write_frame(&hidden_state("running")).await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        peer.write_frame(&json!({"type":"system","subtype":"init"}))
+            .await;
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        peer.write_frame(&hidden_state("idle")).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        peer.write_frame(&result_frame("follow-up", &[])).await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let client = ClaudeClient::connect(
+        ClaudeOptions::builder()
+            .custom_transport(transport)
+            .wait_for_background_agents(true)
+            .background_wait_ceiling(Duration::from_secs(10))
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.send_message("go").await.unwrap();
+    let mut response = client.receive_response();
+    let mut texts = Vec::new();
+    while let Some(item) = response.next().await {
+        if let Some(text) = item.unwrap().text() {
+            texts.push(text.to_owned());
+        }
+    }
+    assert_eq!(texts, ["first", "follow-up"]);
+    client.close().await.unwrap();
+    peer_done.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ceiling_limits_only_the_gap_and_idle_grace_survives_a_disabled_ceiling() {
+    for (open_turn, limit, expected) in [(false, 10, 10), (true, 10, 5), (true, 2, 2), (true, 0, 5)]
+    {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let prompt = peer.read_frame().await.unwrap();
+            peer.write_frame(&hidden_state("running")).await;
+            peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+                .await;
+            if open_turn {
+                peer.write_frame(&json!({"type":"system","subtype":"init"}))
+                    .await;
+                peer.write_frame(&hidden_state("idle")).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            peer.write_frame(&json!({"type":"system","subtype":"status"}))
+                .await;
+            assert!(peer.read_frame().await.is_none());
+        });
+        let client = ClaudeClient::connect(
+            ClaudeOptions::builder()
+                .custom_transport(transport)
+                .wait_for_background_agents(true)
+                .background_wait_ceiling(Duration::from_secs(limit))
+                .build(),
+        )
+        .await
+        .unwrap();
+        client.send_message("go").await.unwrap();
+        let mut response = client.receive_response();
+        let now = tokio::time::Instant::now();
+        let mut seen = Vec::new();
+        while let Some(item) = timeout(Duration::from_secs(12), response.next())
+            .await
+            .unwrap()
+        {
+            seen.push(item.unwrap());
+        }
+        assert_eq!(seen.len(), if open_turn { 3 } else { 2 });
+        assert_eq!(now.elapsed(), Duration::from_secs(expected));
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn query_bounds_running_state_after_result_and_drains_final_frames() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let prompt = peer.read_frame().await.unwrap();
+        peer.write_frame(&hidden_state("running")).await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+            .await;
+        assert!(peer.read_frame().await.is_none());
+        peer.write_frame(&json!({"type":"system","subtype":"status"}))
+            .await;
+    });
+    let mut out = query(
+        "first",
+        ClaudeOptions::builder()
+            .custom_transport(transport)
+            .can_use_tool(|_| async { PermissionDecision::allow() })
+            .background_wait_ceiling(Duration::from_secs(2))
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.next().await.unwrap().unwrap().text(), Some("first"));
+    let now = tokio::time::Instant::now();
+    assert!(
+        matches!(timeout(LIMIT, out.next()).await.unwrap(), Some(Ok(Message::System(s))) if s.subtype == "status")
+    );
+    assert_eq!(now.elapsed(), Duration::from_secs(2));
+    assert!(out.next().await.is_none());
+    peer_done.await.unwrap();
+}
+
+#[tokio::test]
+async fn typed_queries_follow_reinitialization_without_exposing_account_data() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({
+            "models":[{"value":"sonnet","displayName":"Sonnet","resolvedModel":"resolved",
+                "supportsEffort":true,"supportedEffortLevels":["high","xhigh"],"future":1}],
+            "commands":[{"name":"check","argumentHint":"file"}],
+            "agents":[{"name":"explore","model":"sonnet"}],
+            "account":{"apiProvider":"gateway","subscriptionType":"team","email":"private","other":"private"}
+        })).await;
+        peer.accept_initialize(json!({"models":[],"agents":[{}],"commands":[],"account":null}))
+            .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let client =
+        ClaudeClient::connect(ClaudeOptions::builder().custom_transport(transport).build())
+            .await
+            .unwrap();
+    let model = client.supported_models().unwrap().remove(0);
+    assert_eq!(model.resolved_model.as_deref(), Some("resolved"));
+    assert_eq!(
+        model.supported_effort_levels.unwrap()[1],
+        claude_agent_sdk::Effort::XHigh
+    );
+    assert_eq!(model.extra["future"], 1);
+    assert_eq!(
+        client.supported_commands().unwrap()[0].argument_hint,
+        "file"
+    );
+    assert_eq!(client.supported_agents().unwrap()[0].name, "explore");
+    let account = client.account_info().unwrap().unwrap();
+    assert_eq!(account.api_provider.as_deref(), Some("gateway"));
+    assert_eq!(account.email.as_deref(), Some("private"));
+    assert!(!format!("{account:?}").contains("private"));
+    client.reinitialize().await.unwrap();
+    assert!(client.supported_models().unwrap().is_empty());
+    assert!(client.supported_commands().unwrap().is_empty());
+    assert!(matches!(client.supported_agents(), Err(Error::Protocol(_))));
+    assert!(client.account_info().unwrap().is_none());
+    assert_eq!(client.initialize_response()["models"][0]["value"], "sonnet");
+    client.close().await.unwrap();
+    peer_done.await.unwrap();
+}

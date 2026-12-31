@@ -2,7 +2,7 @@
 
 通过 Tokio 启动本机 `claude` 子进程，在 stdin 和 stdout 之间双向传输 NDJSON。SDK 使用原生 Rust，禁止 unsafe 代码，无需 Python、Node.js 桥接或自定义 FFI。使用原生 Claude Code 安装包时，运行程序只需本地 CLI 和 Rust 构建产物。
 
-本项目独立维护，与 Anthropic 无隶属关系。协议核对环境为 Windows、Claude Code `2.1.358`、Rust `1.95.0`。离线测试不需要安装 Claude 或配置账号。
+本项目独立维护，与 Anthropic 无隶属关系。**项目不捆绑或自动下载 CLI，已验证兼容 Claude Code `2.1.358`**（Windows、Rust `1.95.0`）。本机运行时请单独安装该版本，通过 PATH 或 `cli_path` 指定。其他版本未验证。离线测试不需要安装 Claude 或配置账号。
 
 ## 接入
 
@@ -77,7 +77,9 @@ while let Some(item) = output.next().await {
 - 需要在领取时选择目录可用实验性的 `prewarm_spare(options).await?.claim(cwd, ClaimOptions::default()).await?`。领取只执行一次，可指定权限模式、模型、追加提示词等。要求 CLI 支持 `--await-claim`，仅用于无外部存储的新会话。
 - 每次最多保留 64 条未确认的输入，与 [CLI 结果中的 UUID 列表上限](https://code.claude.com/docs/en/agent-sdk/typescript#user_message_uuids)一致。CLI 报告 `command_lifecycle` 丢弃或取消后，无需为该输入再等一条结果。`ResultMessage.user_message_uuids` 保留本轮确认的 UUID 列表。
 - `wait_for_background_agents(true)` 让 `query` 和 `receive_response()` 等待本地子代理与工作流以及主会话的后续响应。可能收到多条 `result`。需要 CLI 提供任务和会话状态，SDK 会开启相应的子进程环境选项。
-- `wait_for_background_tasks(true)` 同时等待命令、监视器等任务。两种等待方式以后设置的为准。长期运行的任务可能一直不退出，可通过 `stop_task` 停止，或用 Tokio 的 `timeout` 限制整段操作。
+- `wait_for_background_tasks(true)` 同时等待命令、监视器等任务。两种等待方式以后设置的为准。可用 `stop_task` 停止任务，或用 Tokio 的 `timeout` 限制整段操作。
+- `background_wait_ceiling(Duration::from_secs(30))` 限制收到结果后等待下一轮的时间。默认读取子进程环境的 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`，缺失或格式错误时用 10 分钟，最大值为 2,147,483,647 毫秒。显式设置接受该范围内的整毫秒，优先于环境变量，零关闭此上限。自定义传输仅设置 SDK 侧计时。
+- 每次收到结果、轮间重新进入 `running` 或最后一个已知本地代理结束时重新计时。主轮执行、等待审批或交互（`requires_action`）、本地代理或工作流运行时暂停。若后续轮次先报 `idle`，最多再等 5 秒接收迟到的结果，已启用的更短上限优先。达到上限后 `receive_response()` 结束本次读取，`query` 在输入结束且没有待答提示时关闭 stdin 并读到 EOF。显式 `idle_timeout` 仍会独立报错。
 
 ## 多轮会话
 
@@ -112,9 +114,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `send_user_message` 可以指定提示的 UUID 和会话标识。默认生成 UUID。
 - `receive_response()` 默认读到下一条 `result`。未到达响应结束位置就遇到 EOF 会返回 `Error::MissingResult`。
 - `receive_messages()` 跨轮读取，直到连接结束。`next_message().await` 每次只读一个消息。
-- `interrupt()` 等待 CLI 确认中断。本轮剩余消息仍在队列中。若只中止读取，CLI 仍可能继续生成。`interrupt_with_receipt(true)` 同时请求取消队列，可检查 `still_queued` 和 `cancelled`。旧版 CLI 可能只返回 `None`，不能据此判断哪些输入可重发。
-- 连接恢复后用 `reinitialize()` 获取新的初始化响应。`initialize_response()` 保留启动时的快照。SDK 跳过仍在处理的重复审批，应用可按 `ToolPermissionRequest::request_id()` 避免已经处理过的请求重复产生副作用。
+- `interrupt()` 等待 CLI 确认中断。本轮剩余消息仍在队列中。确认后只收到 `idle` 时，没有待答提示就结束响应，有正在中断的提示则给迟到结果留出上述宽限期。SDK 不会构造成功结果。若只中止读取，CLI 仍可能继续生成。
+- `interrupt_with_receipt(true)` 同时请求取消队列，可检查 `still_queued` 和 `cancelled`。回执中仍排队的提示会保留。旧版 CLI 可能只返回 `None`，不能据此判断哪些输入可重发。
 - `close().await` 可重复调用。丢弃最后一个客户端或未读完的单次查询流会触发子进程回收。
+
+### 重连与待处理请求
+
+传输仍可用时，调用 `client.reinitialize().await?` 刷新能力并重新分发 CLI 列出的待处理请求。原始 `initialize_response()` 保留启动快照，类型化查询读取最近一次成功初始化的数据。
+
+旧连接已收到 EOF、报告进程退出或完成关闭后，用 `let client = client.reconnect().await?;` 建立新连接。旧客户端及其克隆保持断开。每条连接只能成功替换一次，失败后可以再次尝试。SDK 复用启动配置和已注册的回调，不重发用户输入或运行时控制请求。
+
+- 本机重连按已知会话 UUID 恢复持久化记录，重连时不会再次分支或截断会话。无可用 UUID、关闭持久化或使用已领取的 spare 进程时，重连会报错。新进程只能恢复已保存的历史。
+- 自定义传输会再次调用原工厂，工厂负责接回同一远端会话。对端可在初始化响应中重放待审批、用户对话和 MCP 交互请求。SDK 按请求 ID 跳过仍在处理的重复回调。对于已完成的回调，可用 `ToolPermissionRequest::request_id()`、`UserDialogRequest.request_id` 或 `ElicitationRequest::request_id()` 避免重复产生副作用。
+- 用 `on_user_dialog(kinds, callback)` 声明应用能显示的对话类型。回调根据 `dialog_kind` 和 `payload` 返回 `UserDialogResult::Completed { result }` 或 `UserDialogResult::Cancelled`。未声明的类型交由其他已连接客户端处理。
 
 ## 权限、Hook 和 MCP
 
@@ -209,7 +221,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **默认使用本机 Claude Code 的完整官方预设**。调用 `minimal_system_prompt()` 可切换为官方 Agent SDK 的最小提示词，等价于 `system_prompt("")`。使用 `system_prompt("…")` 自定义提示词，或用 `append_system_prompt("…")` 在当前提示词后追加指令。
 - `claude_code_preset()` 可恢复完整预设。只有完整预设支持 `exclude_dynamic_sections(true)`。支持快照的 CLI 可用 `system_prompt_snapshot(false)` 请求每次重新渲染。
-- `settings(json)` 和 `managed_settings(json)` 默认通过命令行传递，内容可能对本机其他用户可见。涉及敏感配置时请使用 `settings_delivery(SettingsDelivery::Initialize)`，SDK 通过 stdin 传递并要求 CLI 确认。已有设置文件用 `settings_file(path)`，路径相对 CLI 工作目录解析，不能与内联设置或 `sandbox` 同时使用。
+- `system_prompt_blocks(["固定规则", SYSTEM_PROMPT_DYNAMIC_BOUNDARY, "本次会话的上下文"])` 通过初始化请求发送分块提示词。可选的分界标记独占一项，最多出现一次，后面的内容排除在跨会话共享缓存前缀之外。也可用 `system_prompt_file(path)` 让 CLI 从文件读取提示词。预设、文本、数组和文件以后设置的为准，都能配合 `append_system_prompt`。
+- `settings(json)` 和 `managed_settings(json)` 默认通过命令行传递，内容可能对本机其他用户可见。涉及敏感配置时请使用 `settings_delivery(SettingsDelivery::Initialize)`，SDK 通过 stdin 传递并要求 CLI 确认。
+- `settings_file(path)` 与内联 `settings` 互斥。单独使用时传入文件路径，与 `sandbox` 同用时 SDK 按 CLI 工作目录读取 UTF-8 JSON 对象，保留以文件目录为基准的权限和沙箱路径，合并后默认通过 stdin 发送。显式选择 `SettingsDelivery::Argv` 会把文件内容放入命令行。源文件保持不变，加入沙箱禁止写入列表，非绕过权限模式下还要求编辑审批。读取或解析失败会终止启动。
 - `skills(["report", "plugin:review"])` 通过初始化请求过滤主会话中的技能，并添加相应的 `Skill(name)` 允许规则。显式空列表过滤全部技能，省略时不筛选。`all_skills()` 允许全部已发现的技能。默认从用户和项目配置发现技能，显式 `setting_sources` 优先。限制内置工具时记得包含 `Skill`。
 - `plugin_dir(path)` 可多次加载可信本地插件目录或 zip。`add_dir(path)` 允许 CLI 访问额外目录。插件可执行代码，请核对来源。
 - `sandbox(SandboxSettings::enabled())` 请求启用 CLI 沙箱，默认要求启动成功，保留 Bash 审批。网络和文件系统规则通过 `SandboxNetworkConfig`、`SandboxFilesystemConfig` 设置。合并时累加拒绝列表和凭据条目，显式白名单替换旧值。新增读取限制会清理冲突的继承放行项，收紧域名规则会移除未显式保留的代理端口。支持 `credentials` 和 `network.tls_terminate`。实际隔离取决于 CLI 和操作系统，见[沙箱说明](https://code.claude.com/docs/en/sandboxing)。
@@ -328,15 +342,15 @@ let first = base.clone().build();
 let resume = |id: String| base.resume(id).build();
 ```
 
-新会话保留本地记录并通过 CLI 的 `--session-mirror` 复制到存储。SDK 在交付结果前等待已收到的批次完成，默认采用 `SessionMirrorMode::Strict`，首次失败即报错。读写时限默认沿用 `request_timeout`，可分别设置 `session_store_load_timeout` 和 `session_store_write_timeout`。外部存储与关闭持久化、文件检查点互斥。
+新会话保留本地记录并通过 CLI 的 `--session-mirror` 复制到存储。默认采用 `SessionMirrorMode::BestEffort` 和 `SessionMirrorFlushMode::Batched`。SDK 在超过批量阈值、收到结果、空闲或 EOF 时刷新，在交付结果前等待已收到的批次完成。读写时限默认沿用 `request_timeout`，可分别设置 `session_store_load_timeout` 和 `session_store_write_timeout`。外部存储与关闭持久化、文件检查点互斥。
 
-选择 `session_mirror_mode(SessionMirrorMode::BestEffort)` 后，写入失败会产生 `mirror_error` 并继续交付结果，失败批次可能丢失。可注册 `on_session_mirror_error`。仅当每条记录都有 UUID 时才允许重试，默认最多尝试三次，超时不重试。默认立即启动写入，`SessionMirrorFlushMode::Batched` 可按批量阈值、结果、空闲或 EOF 刷新。
+尽力写入按 `SessionKey` 合并和独立重试。非超时失败默认共尝试三次，间隔 200 和 800 毫秒，超时不重试。无 UUID 的元数据也参与重试，适配器应原子追加以免部分写入后重复。最终失败会产生 `mirror_error` 并继续交付结果，失败批次可能丢失。可注册 `on_session_mirror_error` 监控。需要沿用旧行为时，同时选择 `session_mirror_mode(SessionMirrorMode::Strict)` 和 `session_mirror_flush_mode(SessionMirrorFlushMode::Eager)`，立即启动写入，首次失败即终止会话。
 
 按 UUID 恢复时，缺失记录会报错。`continue_conversation(true)` 需要实现 `list_sessions`，按修改时间从新到旧跳过无效 UUID、空记录、缺失记录和旁支。找不到可恢复的会话时新建，后端报错则终止。实现 `list_subkeys` 可恢复子代理记录。恢复使用独立临时配置目录，退出后清理，不复制用户凭据和设置，请通过子进程环境提供必要配置。`InMemorySessionStore` 仅适用于测试和进程内使用。详见[外部存储协议](https://code.claude.com/docs/en/agent-sdk/session-storage)。
 
 `ExternalSessionManager::new(store.clone())` 在同一个适配器上提供异步列表、详情、消息分页、重命名、标签、分支、子代理和删除接口。列表按需读取历史。适配器可以用 `fold_session_summary` 增量维护摘要并实现 `list_session_summaries`，减少分页时加载的完整记录。跨项目查找需要实现 `list_projects`，同一 UUID 匹配多个项目时需指定目录。删除主记录会一并删除子记录。`with_timeout` 可限制每次存储调用。
 
-`append_batch(&[SessionAppendBatch])` 一次提交多个会话或子代理的记录。镜像写入繁忙时，SDK 将排队的记录按原顺序合并提交。适配器默认逐批调用 `append`，中途失败时前几批可能已生效。需要事务时请覆盖 `append_batch`。
+严格模式合并多个键时调用 `append_batch(&[SessionAppendBatch])`。适配器默认逐批调用 `append`，中途失败时前几批可能已生效。需要事务时请覆盖 `append_batch`。
 
 ## 文件检查点
 
@@ -366,10 +380,14 @@ async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
 
 ## 运行时控制
 
-以下异步方法可在读取消息期间通过 `ClaudeClient` 的克隆调用。
+以下方法可在读取消息期间通过 `ClaudeClient` 的克隆调用。初始化信息的四个查询是同步方法，不产生额外的 CLI 请求。列表缺失或格式错误会返回 `Error::Protocol`。
 
 | 方法 | 用途 |
 | --- | --- |
+| `supported_models()` | 返回 `Vec<ModelInfo>`，含模型标识、显示名、推理强度和能力信息。 |
+| `supported_commands()` | 返回 `Vec<SlashCommand>`，含命令名、说明和参数提示。 |
+| `supported_agents()` | 返回 `Vec<AgentInfo>`，含代理名、说明和可选模型。 |
+| `account_info()` | 返回 `Option<AccountInfo>`，CLI 未披露时为 `None`。请保护邮箱和组织信息。 |
 | `get_mcp_status()` | 查询服务名、连接状态、错误和扩展字段。 |
 | `set_mcp_permission_mode_override(name, mode)` | 为单个服务设置更严格的 `McpPermissionMode::Default` 或 `Auto`，传 `None` 清除。服务尚未连接时注意返回的警告。 |
 | `get_settings()`、`apply_flag_settings(settings)` | 读取生效配置和来源，或传入 JSON 对象更新进程内设置。 |
@@ -424,7 +442,7 @@ Windows 下优先使用原生 `claude.exe`。识别到标准 npm 或 pnpm 的 Cl
 
 ## 版本与发布
 
-采用 [MIT 许可证](LICENSE)。最低 Rust 版本为 1.95。版本号以 `Cargo.toml` 为准，同步更新锁文件和 `CHANGELOG.md`。在干净工作区执行以下命令只做发布预演。
+Rust SDK 采用 [MIT 许可证](./LICENSE)，发布包不含 Claude Code CLI。最低 Rust 版本为 1.95。版本号以 `Cargo.toml` 为准，同步更新锁文件和 `CHANGELOG.md`。在干净工作区执行以下命令只做发布预演。
 
 ```sh
 cargo publish --locked --dry-run --registry crates-io -p claude-agent-sdk-stdio

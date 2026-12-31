@@ -2,6 +2,10 @@ use super::*;
 use crate::{CustomTransport, McpServerConfig, sessions::parse_strict_uuid};
 use std::io::Write;
 
+const BG_WAIT_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+const DEFAULT_BG_WAIT_MS: u64 = 600_000;
+const MAX_BG_WAIT_MS: u64 = i32::MAX as u64;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     FirstResult,
@@ -11,11 +15,12 @@ pub(crate) enum Wait {
 
 #[derive(Default, Clone)]
 pub(super) struct Launch {
+    background_wait_ceiling: Option<Duration>,
     resume_at: Option<String>,
     drops_turn: Option<String>,
     servers: BTreeMap<String, McpServerConfig>,
     files: Vec<PathBuf>,
-    extra: Vec<String>,
+    pub(super) extra: Vec<String>,
 }
 
 impl ClaudeOptionsBuilder {
@@ -29,14 +34,22 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Also wait for shells, monitors and other long-lived tasks. Such a task
-    /// may never finish. Use idle_timeout or stop_task to bound the wait.
+    /// Also wait for shells, monitors and other long-lived tasks.
     pub fn wait_for_background_tasks(mut self, enabled: bool) -> Self {
         self.0.wait = if enabled {
             Wait::All
         } else {
             Wait::FirstResult
         };
+        self
+    }
+
+    /// Limit the gap between background turns. Defaults to the child environment's
+    /// CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS or ten minutes. Zero disables the limit.
+    /// The SDK pauses this timer during a turn, a user decision or a tracked agent.
+    /// Explicit values also configure the local CLI, overriding the environment.
+    pub fn background_wait_ceiling(mut self, ceiling: Duration) -> Self {
+        self.0.launch.background_wait_ceiling = Some(ceiling);
         self
     }
 
@@ -91,6 +104,14 @@ impl ClaudeOptionsBuilder {
     }
 
     pub(super) fn configure_wait(&mut self) {
+        if self.0.custom_transport.is_none()
+            && let Some(ceiling) = self.0.launch.background_wait_ceiling
+        {
+            self.0.set_env(
+                BG_WAIT_ENV.into(),
+                Some(ceiling.as_millis().to_string().into()),
+            );
+        }
         if self.0.needs_session_state() && self.0.custom_transport.is_none() {
             for key in [
                 "CLAUDE_CODE_SDK_READS_SESSION_STATE",
@@ -105,11 +126,67 @@ impl ClaudeOptionsBuilder {
 }
 
 impl ClaudeOptions {
+    pub(crate) fn can_reconnect(&self) -> bool {
+        !self.await_claim && (self.custom_transport.is_some() || !self.no_session_persistence)
+    }
+
+    // These options are materialized into connection-scoped files at startup.
+    pub(crate) fn has_temporary_launch_files(&self) -> bool {
+        self.session_store.is_some()
+            || (self.custom_transport.is_none() && !self.launch.servers.is_empty())
+    }
+
+    pub(crate) fn resume_after_disconnect(mut self, observed: Option<&str>) -> Result<Self> {
+        // A custom factory owns the peer and receives its original launch flags.
+        if self.custom_transport.is_some() {
+            return Ok(self);
+        }
+        let id = observed
+            .or(self.session_id.as_deref())
+            .or_else(|| self.resume.as_deref().filter(|_| !self.fork_session))
+            .ok_or(Error::InvalidOption(
+                "cannot reconnect without a session UUID",
+            ))?;
+        parse_strict_uuid(id)?;
+        // Forking, truncating or resolving "most recent" a second time would
+        // reconnect to a different conversation or lose subsequent work.
+        self.resume = Some(id.to_owned());
+        self.session_id = None;
+        self.fork_session = false;
+        self.continue_conversation = false;
+        self.launch.resume_at = None;
+        self.launch.drops_turn = None;
+        // A dynamically registered SDK server can now require session state
+        // even if no callback was registered on the original launch.
+        Ok(ClaudeOptionsBuilder(self).build())
+    }
+
+    pub(crate) fn background_wait_ceiling(&self) -> Option<Duration> {
+        if let Some(value) = self.launch.background_wait_ceiling {
+            return (!value.is_zero()).then_some(value);
+        }
+        // Match the SDK's fallback for malformed environment values and the
+        // maximum delay supported by the CLI's JavaScript timer.
+        let ms = self
+            .child_env(BG_WAIT_ENV)
+            .and_then(|raw| raw.to_str()?.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BG_WAIT_MS);
+        (ms != 0).then(|| Duration::from_millis(ms.min(MAX_BG_WAIT_MS)))
+    }
+
     fn needs_session_state(&self) -> bool {
         self.wait != Wait::FirstResult || self.handlers.needs_bidirectional_input()
     }
 
     pub(super) fn validate_launch(&self) -> Result<()> {
+        if let Some(value) = self.launch.background_wait_ceiling
+            && (value > Duration::from_millis(MAX_BG_WAIT_MS)
+                || !value.subsec_nanos().is_multiple_of(1_000_000))
+        {
+            return Err(Error::InvalidOption(
+                "background_wait_ceiling must be whole milliseconds in 0..=2147483647",
+            ));
+        }
         if self.max_message_bytes == Some(0) {
             return Err(Error::InvalidOption("max_message_bytes must be positive"));
         }
