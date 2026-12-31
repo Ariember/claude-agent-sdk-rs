@@ -1353,3 +1353,116 @@ fn permission_suggestions_parse_known_unknown_and_reject_malformed_without_leaki
             extra: Default::default(),
         });
 }
+
+#[test]
+fn tool_permission_request_decodes_auto_mode_unchecked_and_display_fields() {
+    let raw = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "rm -rf /tmp/demo" },
+        "tool_use_id": "toolu_auto",
+        "decision_reason": "Auto mode safety check is unavailable",
+        "title": "Claude wants to run Bash",
+        "display_name": "Run command",
+        "description": "Unchecked by auto mode",
+        "auto_mode_unchecked": true
+    });
+    let req: ToolPermissionRequest = serde_json::from_value(raw).unwrap();
+    assert!(req.auto_mode_unchecked);
+    assert_eq!(req.title.as_deref(), Some("Claude wants to run Bash"));
+    assert_eq!(req.display_name.as_deref(), Some("Run command"));
+    assert_eq!(req.description.as_deref(), Some("Unchecked by auto mode"));
+
+    let minimal: ToolPermissionRequest = serde_json::from_value(json!({
+        "tool_name": "Read",
+        "input": { "file_path": "a.rs" }
+    }))
+    .unwrap();
+    assert!(!minimal.auto_mode_unchecked);
+    assert!(minimal.title.is_none());
+}
+
+#[test]
+fn elicitation_request_result_and_hook_outputs_match_wire_format() {
+    let form: ElicitationRequest = serde_json::from_value(json!({
+        "subtype": "elicitation",
+        "mcp_server_name": "github",
+        "message": "Select repository",
+        "mode": "form",
+        "requested_schema": {
+            "type": "object",
+            "properties": { "repo": { "type": "string" } }
+        },
+        "property_order": ["repo"],
+        "title": "Repository",
+        "display_name": "GitHub",
+        "description": "Choose target repo"
+    }))
+    .unwrap();
+    assert_eq!(form.server_name(), "github");
+    assert_eq!(form.mode, Some(ElicitationMode::Form));
+    assert_eq!(form.property_order, Some(vec!["repo".to_owned()]));
+
+    let bad_schema = json!({
+        "mcp_server_name": "github",
+        "message": "msg",
+        "requested_schema": "secret-schema"
+    });
+    let err = serde_json::from_value::<ElicitationRequest>(bad_schema).unwrap_err();
+    assert!(!err.to_string().contains("secret-schema"));
+
+    assert_eq!(
+        ElicitationResult::accept().into_wire().unwrap(),
+        json!({ "action": "accept" })
+    );
+    assert_eq!(
+        ElicitationResult::accept_with_content(json!({ "repo": "demo" }))
+            .into_wire()
+            .unwrap(),
+        json!({ "action": "accept", "content": { "repo": "demo" } })
+    );
+    assert_eq!(
+        ElicitationResult::decline().into_wire().unwrap(),
+        json!({ "action": "decline" })
+    );
+    assert_eq!(
+        ElicitationResult::cancel().into_wire().unwrap(),
+        json!({ "action": "cancel" })
+    );
+    assert!(
+        ElicitationResult::accept_with_content(json!(["bad"]))
+            .into_wire()
+            .is_err()
+    );
+    assert!(
+        (ElicitationResult {
+            action: ElicitationAction::Decline,
+            content: Some(json!({ "repo": "demo" })),
+        })
+        .into_wire()
+        .is_err()
+    );
+
+    let hook_out =
+        HookOutput::elicitation(ElicitationResult::accept_with_content(json!({ "k": "v" })));
+    assert_eq!(
+        serde_json::to_value(hook_out).unwrap(),
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "Elicitation",
+                "action": "accept",
+                "content": { "k": "v" }
+            }
+        })
+    );
+    let override_out = HookOutput::elicitation_result(ElicitationResult::cancel());
+    assert_eq!(
+        serde_json::to_value(override_out).unwrap(),
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "ElicitationResult",
+                "action": "cancel"
+            }
+        })
+    );
+}

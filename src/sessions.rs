@@ -9,17 +9,22 @@ mod external;
 mod mirror;
 pub use external::*;
 pub(crate) use mirror::SessionMirror;
+pub use mirror::{
+    SessionMirrorError, SessionMirrorFlushMode, SessionMirrorMode, SessionMirrorOptions,
+};
 
 #[cfg(test)]
 mod tests;
 mod transcript;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
-    ffi::OsString,
-    fs, io,
+    ffi::{OsStr, OsString},
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +34,8 @@ use uuid::Uuid;
 use crate::{Error, Result};
 
 const MAX_SANITIZED_LENGTH: usize = 200;
+pub(super) const MAX_SUBAGENT_DEPTH: usize = 16;
+const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
 
 /// Local filesystem store rooted at a Claude Code configuration directory
 /// (typically `~/.claude` or `$CLAUDE_CONFIG_DIR`).
@@ -38,7 +45,7 @@ pub struct SessionStore {
 }
 
 /// Directory filter and pagination for session listings and conversation history.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionQuery {
     /// Restrict listing to sessions belonging to this working directory.
     pub directory: Option<PathBuf>,
@@ -46,6 +53,20 @@ pub struct SessionQuery {
     pub limit: Option<usize>,
     /// Number of results to skip after ordering and filtering.
     pub offset: usize,
+    /// When `directory` is inside a git repository, include sessions from all
+    /// git worktrees of that repository. Defaults to `true` (local store only).
+    pub include_worktrees: bool,
+}
+
+impl Default for SessionQuery {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            limit: None,
+            offset: 0,
+            include_worktrees: true,
+        }
+    }
 }
 
 impl SessionQuery {
@@ -61,6 +82,11 @@ impl SessionQuery {
 
     pub fn offset(mut self, offset: usize) -> Self {
         self.offset = offset;
+        self
+    }
+
+    pub fn include_worktrees(mut self, include: bool) -> Self {
+        self.include_worktrees = include;
         self
     }
 }
@@ -151,6 +177,9 @@ pub struct SessionMessage {
     /// Parent tool use ID when associated with a tool invocation, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_use_id: Option<String>,
+    /// Spawning subagent ID for nested subagent messages, if present in metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
     /// Raw Anthropic API message object (`{ "role": ..., "content": ... }`).
     pub message: Value,
 }
@@ -212,7 +241,12 @@ impl SessionStore {
     /// transcript supplies the listing. A lookup by UUID alone rejects ambiguity.
     pub fn list_sessions(&self, options: SessionQuery) -> Result<Vec<SessionInfo>> {
         let mut by_id = HashMap::<String, SessionInfo>::new();
-        for file in self.files(options.directory.as_deref(), None)? {
+        let scopes = options
+            .directory
+            .as_deref()
+            .map(|dir| resolve_directory_scopes(dir, options.include_worktrees))
+            .transpose()?;
+        for file in self.files_in_scopes(scopes.as_deref(), None)? {
             let Some(info) = file.info else { continue };
             if by_id
                 .get(&file.id)
@@ -236,7 +270,9 @@ impl SessionStore {
         session_id: &str,
         directory: Option<&Path>,
     ) -> Result<Option<SessionInfo>> {
-        Ok(self.find(session_id, directory)?.and_then(|file| file.info))
+        Ok(self
+            .find_in_scope(session_id, directory, true)?
+            .and_then(|file| file.info))
     }
 
     /// Reconstruct the current conversation in chronological order, including
@@ -247,55 +283,42 @@ impl SessionStore {
         options: SessionQuery,
     ) -> Result<Vec<SessionMessage>> {
         let file = self
-            .find(session_id, options.directory.as_deref())?
+            .find_in_scope(
+                session_id,
+                options.directory.as_deref(),
+                options.include_worktrees,
+            )?
             .ok_or_else(session_not_found)?;
         let chain = transcript::chain(&file.path, None, transcript::ChainMode::Main)?;
-        Ok(options.page(
-            chain.into_iter().filter_map(|entry| {
-                transcript::message(entry, &file.id, transcript::ChainMode::Main)
-            }),
-        ))
+        Ok(options.page(chain.into_iter().filter_map(|entry| {
+            transcript::message(entry, &file.id, transcript::ChainMode::Main, None)
+        })))
     }
 
-    /// List subagent IDs persisted under `<session_id>/subagents/agent-<id>.jsonl`,
-    /// sorted alphabetically. Returns an empty list when no subagent transcripts exist.
+    /// List subagent IDs persisted under `<session_id>/subagents/**`
+    /// (`agent-<id>.jsonl`, including nested subdirectories), sorted
+    /// alphabetically. Returns an empty list when no subagent transcripts exist.
     pub fn list_subagents(
         &self,
         session_id: &str,
         directory: Option<&Path>,
     ) -> Result<Vec<String>> {
         let file = self
-            .find(session_id, directory)?
+            .find_in_scope(session_id, directory, true)?
             .ok_or_else(session_not_found)?;
         let Some(subagents_dir) = self.subagents_dir(&file)? else {
             return Ok(Vec::new());
         };
-        let mut ids = Vec::new();
-        for entry in fs::read_dir(&subagents_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(agent_id) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("agent-"))
-                .and_then(|s| s.strip_suffix(".jsonl"))
-                .filter(|id| validate_agent_id(id).is_ok())
-            else {
-                continue;
-            };
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if is_link(&meta) || !meta.is_file() {
-                continue;
-            }
-            ids.push(agent_id.to_owned());
-        }
+        let (found, _) = walk_subagents(&subagents_dir, None)?;
+        let mut ids: Vec<String> = found.into_iter().map(|entry| entry.agent_id).collect();
         ids.sort();
         ids.dedup();
         Ok(ids)
     }
 
     /// Reconstruct a subagent's independent conversation history in chronological
-    /// order, including sidechain entries and parallel tool calls/results.
+    /// order, including sidechain entries, parallel tool calls/results, and
+    /// parent linkage from sibling `agent-<id>.meta.json` sidecars.
     /// Applies pagination to visible messages.
     pub fn get_subagent_messages(
         &self,
@@ -305,37 +328,33 @@ impl SessionStore {
     ) -> Result<Vec<SessionMessage>> {
         let agent_id = validate_agent_id(agent_id)?;
         let file = self
-            .find(session_id, options.directory.as_deref())?
+            .find_in_scope(
+                session_id,
+                options.directory.as_deref(),
+                options.include_worktrees,
+            )?
             .ok_or_else(session_not_found)?;
         let subagents_dir = self.subagents_dir(&file)?.ok_or_else(subagent_not_found)?;
-        let expected_name = format!("agent-{agent_id}.jsonl");
-        let target = subagents_dir.join(&expected_name);
-        let meta = match fs::symlink_metadata(&target) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(subagent_not_found());
-            }
-            Err(err) => return Err(err.into()),
+        let (mut matches, saw_symlink_dir) = walk_subagents(&subagents_dir, Some(agent_id))?;
+        if matches.len() > 1 {
+            return Err(Error::InvalidOption(
+                "ambiguous subagent ID across nested subagent directories",
+            ));
+        }
+        let found = match matches.pop() {
+            Some(found) => found,
+            None if saw_symlink_dir => return Err(symlink_or_invalid_error()),
+            None => return Err(subagent_not_found()),
         };
-        if is_link(&meta) || !meta.is_file() {
-            return Err(symlink_or_invalid_error());
-        }
-        let canonical_dir = fs::canonicalize(&subagents_dir)?;
-        let canonical_target = fs::canonicalize(&target)?;
-        let actual_name = canonical_target.file_name().and_then(|s| s.to_str());
-        let name_matches = actual_name.is_some_and(|name| {
-            if cfg!(windows) {
-                name.eq_ignore_ascii_case(&expected_name)
-            } else {
-                name == expected_name
-            }
-        });
-        if canonical_target.parent() != Some(canonical_dir.as_path()) || !name_matches {
-            return Err(symlink_or_invalid_error());
-        }
-        let chain = transcript::chain(&target, None, transcript::ChainMode::Subagent)?;
+        let parent = read_subagent_sidecar(&found.path, &found.canonical_parent, agent_id)?;
+        let chain = transcript::chain(&found.path, None, transcript::ChainMode::Subagent)?;
         Ok(options.page(chain.into_iter().filter_map(|entry| {
-            transcript::message(entry, &file.id, transcript::ChainMode::Subagent)
+            transcript::message(
+                entry,
+                &file.id,
+                transcript::ChainMode::Subagent,
+                Some(&parent),
+            )
         })))
     }
 
@@ -460,14 +479,50 @@ impl SessionStore {
     }
 
     fn find(&self, session_id: &str, directory: Option<&Path>) -> Result<Option<TranscriptFile>> {
+        self.find_in_scope(session_id, directory, false)
+    }
+
+    fn find_in_scope(
+        &self,
+        session_id: &str,
+        directory: Option<&Path>,
+        include_worktrees: bool,
+    ) -> Result<Option<TranscriptFile>> {
         let id = parse_strict_uuid(session_id)?.to_string();
-        let mut files = self.files(directory, Some(&id))?;
-        if files.len() > 1 {
+        let Some(dir) = directory else {
+            let mut files = self.files_in_scopes(None, Some(&id))?;
+            if files.len() > 1 {
+                return Err(Error::InvalidOption(
+                    "ambiguous session ID; specify a unique project directory",
+                ));
+            }
+            return Ok(files.pop());
+        };
+        let primary = normalize_directory(dir)?;
+        let mut primary_files =
+            self.files_in_scopes(Some(std::slice::from_ref(&primary)), Some(&id))?;
+        if primary_files.len() > 1 {
             return Err(Error::InvalidOption(
                 "ambiguous session ID; specify a unique project directory",
             ));
         }
-        Ok(files.pop())
+        if let Some(file) = primary_files.pop() {
+            return Ok(Some(file));
+        }
+        if !include_worktrees {
+            return Ok(None);
+        }
+        let siblings = discover_sibling_worktrees(&primary);
+        if siblings.is_empty() {
+            return Ok(None);
+        }
+        let mut sibling_files = self.files_in_scopes(Some(&siblings), Some(&id))?;
+        if sibling_files.len() > 1 {
+            return Err(Error::InvalidOption(
+                "ambiguous session ID; specify a unique project directory",
+            ));
+        }
+        Ok(sibling_files.pop())
     }
 
     fn subagents_dir(&self, file: &TranscriptFile) -> Result<Option<PathBuf>> {
@@ -488,17 +543,9 @@ impl SessionStore {
             return Ok(None);
         }
         let canonical_subagents = fs::canonicalize(&subagents)?;
-        let name_matches = canonical_subagents
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case("subagents")
-                } else {
-                    name == "subagents"
-                }
-            });
-        if canonical_subagents.parent() != Some(canonical_sibling.as_path()) || !name_matches {
+        if canonical_subagents.parent() != Some(canonical_sibling.as_path())
+            || !filename_matches(canonical_subagents.file_name(), "subagents")
+        {
             return Err(symlink_or_invalid_error());
         }
         Ok(Some(subagents))
@@ -506,10 +553,13 @@ impl SessionStore {
 
     // A single path resolver for listing, reads and mutations. Never join
     // user-supplied IDs or transcript contents onto the configuration path.
-    fn files(&self, directory: Option<&Path>, id: Option<&str>) -> Result<Vec<TranscriptFile>> {
-        let scope = directory.map(normalize_directory).transpose()?;
+    fn files_in_scopes(
+        &self,
+        scopes: Option<&[String]>,
+        id: Option<&str>,
+    ) -> Result<Vec<TranscriptFile>> {
         let mut files = Vec::new();
-        for project in self.project_dirs(scope.as_deref())? {
+        for project in self.project_dirs_for_scopes(scopes)? {
             for entry in fs::read_dir(project)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -534,11 +584,11 @@ impl SessionStore {
                 let info = transcript::info(&path, &meta, &canonical)?;
                 // Sanitization maps different paths (e.g. a-b and a_b) to
                 // the same directory. Resolve the scope from the actual cwd.
-                if let Some(target) = scope.as_deref()
+                if let Some(allowed) = scopes
                     && !info
                         .as_ref()
                         .and_then(|info| info.cwd.as_deref())
-                        .is_some_and(|cwd| paths_match(cwd, target))
+                        .is_some_and(|cwd| allowed.iter().any(|target| paths_match(cwd, target)))
                 {
                     continue;
                 }
@@ -550,6 +600,31 @@ impl SessionStore {
             }
         }
         Ok(files)
+    }
+
+    fn project_dirs_for_scopes(&self, scopes: Option<&[String]>) -> Result<Vec<PathBuf>> {
+        let Some(scopes) = scopes else {
+            return self.project_dirs(None);
+        };
+        let mut seen = HashSet::new();
+        let mut dirs = Vec::new();
+        for target in scopes {
+            for dir in self.project_dirs(Some(target))? {
+                let key = dir.file_name().and_then(|n| n.to_str()).map(|name| {
+                    if cfg!(windows) {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name.to_owned()
+                    }
+                });
+                if let Some(key) = key
+                    && seen.insert(key)
+                {
+                    dirs.push(dir);
+                }
+            }
+        }
+        Ok(dirs)
     }
 
     fn project_dirs(&self, directory: Option<&str>) -> Result<Vec<PathBuf>> {
@@ -651,19 +726,345 @@ pub(super) fn validate_agent_id(agent_id: &str) -> Result<&str> {
     }
 }
 
+pub(super) struct ParsedSubagentSubpath<'a> {
+    pub(super) dir_segments: Vec<&'a str>,
+    pub(super) agent_id: &'a str,
+}
+
 // Never use subpaths supplied by storage as arbitrary local file paths.
-pub(super) fn agent_filename(subpath: &str) -> Result<&str> {
-    let name = subpath.strip_prefix("subagents/").filter(|s| {
-        s.strip_prefix("agent-")
-            .is_some_and(|id| validate_agent_id(id).is_ok())
-    });
-    name.ok_or(Error::Protocol("invalid stored subagent path"))
+pub(super) fn parse_subagent_subpath(subpath: &str) -> Result<ParsedSubagentSubpath<'_>> {
+    let invalid = || Error::Protocol("invalid stored subagent path");
+    if subpath.is_empty()
+        || subpath
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'\0') || b.is_ascii_control())
+    {
+        return Err(invalid());
+    }
+    let rest = subpath.strip_prefix("subagents/").ok_or_else(invalid)?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let Some((last, dirs)) = segments.split_last() else {
+        return Err(invalid());
+    };
+    if dirs.len() > MAX_SUBAGENT_DEPTH {
+        return Err(invalid());
+    }
+    for &seg in dirs {
+        if !is_safe_subagent_dir_segment(seg) {
+            return Err(invalid());
+        }
+    }
+    let agent_id = last
+        .strip_prefix("agent-")
+        .filter(|id| validate_agent_id(id).is_ok())
+        .ok_or_else(invalid)?;
+    Ok(ParsedSubagentSubpath {
+        dir_segments: dirs.to_vec(),
+        agent_id,
+    })
 }
 
 pub(super) fn subpath_to_agent_id(subpath: &str) -> Result<&str> {
-    agent_filename(subpath)?
-        .strip_prefix("agent-")
-        .ok_or(Error::Protocol("invalid stored subagent path"))
+    Ok(parse_subagent_subpath(subpath)?.agent_id)
+}
+
+fn is_safe_subagent_dir_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.starts_with('.')
+        || segment.ends_with('.')
+        || segment.contains("..")
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let stem = segment.split('.').next().unwrap_or(segment);
+    !is_windows_reserved_name(stem)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+struct DiscoveredSubagent {
+    agent_id: String,
+    path: PathBuf,
+    canonical_parent: PathBuf,
+}
+
+fn walk_subagents(
+    subagents_dir: &Path,
+    target_agent_id: Option<&str>,
+) -> Result<(Vec<DiscoveredSubagent>, bool)> {
+    let canonical_root = fs::canonicalize(subagents_dir)?;
+    let mut found = Vec::new();
+    let mut saw_symlink_dir = false;
+    walk_subagents_rec(
+        subagents_dir,
+        &canonical_root,
+        &canonical_root,
+        0,
+        target_agent_id,
+        &mut found,
+        &mut saw_symlink_dir,
+    )?;
+    Ok((found, saw_symlink_dir))
+}
+
+fn walk_subagents_rec(
+    current_dir: &Path,
+    current_canonical: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    target_agent_id: Option<&str>,
+    found: &mut Vec<DiscoveredSubagent>,
+    saw_symlink_dir: &mut bool,
+) -> Result<()> {
+    if depth > MAX_SUBAGENT_DEPTH {
+        return Err(Error::Protocol("subagent directory nesting exceeds limit"));
+    }
+    let mut entries: Vec<_> = fs::read_dir(current_dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let expected_target = target_agent_id.map(|id| format!("agent-{id}.jsonl"));
+
+    for entry in entries {
+        let os_name = entry.file_name();
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let matches_target_name = expected_target
+            .as_deref()
+            .is_some_and(|expected| filename_matches(Some(os_name.as_os_str()), expected));
+
+        if is_link(&meta) {
+            if matches_target_name {
+                return Err(symlink_or_invalid_error());
+            }
+            if meta.is_dir() || fs::metadata(&path).is_ok_and(|target| target.is_dir()) {
+                *saw_symlink_dir = true;
+            }
+            continue;
+        }
+        if meta.is_file() {
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            let Some(agent_id) = name
+                .strip_prefix("agent-")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                .filter(|id| validate_agent_id(id).is_ok())
+            else {
+                continue;
+            };
+            if target_agent_id.is_some_and(|target| target != agent_id) {
+                continue;
+            }
+            let canonical_target = fs::canonicalize(&path)?;
+            if canonical_target.parent() != Some(current_canonical)
+                || !canonical_target.starts_with(canonical_root)
+                || !filename_matches(canonical_target.file_name(), name)
+            {
+                return Err(symlink_or_invalid_error());
+            }
+            found.push(DiscoveredSubagent {
+                agent_id: agent_id.to_owned(),
+                path,
+                canonical_parent: current_canonical.to_path_buf(),
+            });
+        } else if meta.is_dir() {
+            if matches_target_name {
+                return Err(symlink_or_invalid_error());
+            }
+            let canonical_child = fs::canonicalize(&path)?;
+            if canonical_child.parent() != Some(current_canonical)
+                || !canonical_child.starts_with(canonical_root)
+            {
+                return Err(symlink_or_invalid_error());
+            }
+            walk_subagents_rec(
+                &path,
+                &canonical_child,
+                canonical_root,
+                depth + 1,
+                target_agent_id,
+                found,
+                saw_symlink_dir,
+            )?;
+        } else if matches_target_name {
+            return Err(symlink_or_invalid_error());
+        }
+    }
+    Ok(())
+}
+
+fn read_subagent_sidecar(
+    transcript_path: &Path,
+    canonical_parent: &Path,
+    agent_id: &str,
+) -> Result<transcript::SubagentParent> {
+    let expected_name = format!("agent-{agent_id}.meta.json");
+    let sidecar = transcript_path.with_file_name(&expected_name);
+    let meta = match fs::symlink_metadata(&sidecar) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(transcript::SubagentParent::default());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if is_link(&meta) || !meta.is_file() {
+        return Err(symlink_or_invalid_error());
+    }
+    let canonical_sidecar = fs::canonicalize(&sidecar)?;
+    if canonical_sidecar.parent() != Some(canonical_parent)
+        || !filename_matches(canonical_sidecar.file_name(), &expected_name)
+    {
+        return Err(symlink_or_invalid_error());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT avoids following a reparse point if swapped in.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(&sidecar)?;
+    let opened_meta = file.metadata()?;
+    if is_link(&opened_meta) || !opened_meta.is_file() {
+        return Err(symlink_or_invalid_error());
+    }
+    if opened_meta.len() > MAX_SIDECAR_BYTES {
+        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    }
+    let parsed: Value = serde_json::from_slice(&buf).map_err(|error| Error::Json {
+        line: error.line(),
+        column: error.column(),
+        category: error.classify(),
+    })?;
+    transcript::parse_subagent_parent(&parsed)
+}
+
+fn filename_matches(actual: Option<&OsStr>, expected: &str) -> bool {
+    actual.and_then(|s| s.to_str()).is_some_and(|name| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(expected)
+        } else {
+            name == expected
+        }
+    })
+}
+
+fn resolve_directory_scopes(directory: &Path, include_worktrees: bool) -> Result<Vec<String>> {
+    let primary = normalize_directory(directory)?;
+    let mut scopes = vec![primary.clone()];
+    if include_worktrees {
+        scopes.extend(discover_sibling_worktrees(&primary));
+    }
+    Ok(scopes)
+}
+
+fn discover_sibling_worktrees(primary: &str) -> Vec<String> {
+    let dir = Path::new(primary);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let output = match Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return Vec::new();
+    };
+    let mut siblings = Vec::<String>::new();
+    let paths = parse_worktree_porcelain(stdout);
+    if paths.len() <= 1 {
+        return siblings;
+    }
+    for raw in paths {
+        if raw.is_empty()
+            || raw.bytes().any(|b| b == b'\0' || b.is_ascii_control())
+            || !Path::new(raw).is_absolute()
+        {
+            continue;
+        }
+        let Ok(normalized) = normalize_directory(Path::new(raw)) else {
+            continue;
+        };
+        if paths_match(&normalized, primary)
+            || siblings.iter().any(|seen| paths_match(seen, &normalized))
+        {
+            continue;
+        }
+        siblings.push(normalized);
+    }
+    siblings
+}
+
+fn parse_worktree_porcelain(stdout: &str) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let mut current: Option<&str> = None;
+    let mut is_bare = false;
+    for line in stdout.lines() {
+        if line.is_empty() {
+            if let Some(path) = current.take()
+                && !is_bare
+            {
+                paths.push(path);
+            }
+            is_bare = false;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = Some(path);
+        } else if line == "bare" {
+            is_bare = true;
+        }
+    }
+    if let Some(path) = current
+        && !is_bare
+    {
+        paths.push(path);
+    }
+    paths
 }
 
 pub(super) fn validate_session_title(title: &str) -> Result<&str> {

@@ -386,6 +386,8 @@ pub struct ResultMessage {
     pub model_usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_uuids: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

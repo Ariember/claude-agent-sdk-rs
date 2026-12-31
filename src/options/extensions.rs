@@ -4,9 +4,11 @@ mod tests;
 use std::{collections::BTreeMap, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
-use super::{ClaudeOptions, ClaudeOptionsBuilder, SandboxSettings, sandbox::settings_json};
+use super::{
+    ClaudeOptions, ClaudeOptionsBuilder, SandboxSettings, sandbox::settings_json_with_home,
+};
 use crate::{AgentDefinition, Error, Result};
 
 /// The CLI configuration scopes consulted for settings, skills and agents.
@@ -29,6 +31,16 @@ impl SettingSource {
     }
 }
 
+/// Delivery of inline settings and managed policy. File paths always use argv.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SettingsDelivery {
+    /// Compatible with older CLIs. Never put secrets on the command line.
+    #[default]
+    Argv,
+    /// Send over stdin and fail the handshake unless the CLI confirms delivery.
+    Initialize,
+}
+
 #[derive(Clone)]
 enum Skills {
     All,
@@ -45,6 +57,11 @@ pub(crate) struct Extensions {
     add_dirs: Vec<PathBuf>,
     sources: Option<Vec<SettingSource>>,
     settings: Option<Value>,
+    settings_file: Option<PathBuf>,
+    managed_settings: Option<Value>,
+    delivery: SettingsDelivery,
+    pub exclude_dynamic_sections: Option<bool>,
+    system_prompt_snapshot: Option<bool>,
     sandbox: Option<SandboxSettings>,
     fallback_model: Option<String>,
     task_budget: Option<u64>,
@@ -75,7 +92,21 @@ pub(crate) fn validate_skill(name: &str) -> Result<()> {
 }
 
 impl Extensions {
-    pub(super) fn validate(&self) -> Result<()> {
+    fn settings_json(&self, options: &ClaudeOptions) -> Result<Option<Value>> {
+        let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = options
+            .child_env(variable)
+            .filter(|path| !path.is_empty())
+            .or_else(|| std::env::home_dir().map(PathBuf::into_os_string))
+            .unwrap_or_else(|| "~".into());
+        settings_json_with_home(
+            self.settings.as_ref(),
+            self.sandbox.as_ref(),
+            &home.to_string_lossy(),
+        )
+    }
+
+    pub(super) fn validate(&self, options: &ClaudeOptions) -> Result<()> {
         if let Some(name) = &self.agent {
             validate_agent_name(name)?;
         }
@@ -98,7 +129,28 @@ impl Extensions {
                 ));
             }
         }
-        settings_json(self.settings.as_ref(), self.sandbox.as_ref())?;
+        if let Some(path) = &self.settings_file {
+            if self.settings.is_some() || self.sandbox.is_some() {
+                return Err(Error::InvalidOption(
+                    "settings_file conflicts with inline settings or sandbox",
+                ));
+            }
+            if path.to_str().is_none_or(|s| {
+                s.trim().is_empty() || s.trim_start().starts_with('{') || s.contains('\0')
+            }) {
+                return Err(Error::InvalidOption("invalid settings file path"));
+            }
+        }
+        if self
+            .managed_settings
+            .as_ref()
+            .is_some_and(|v| !v.is_object())
+        {
+            return Err(Error::InvalidOption(
+                "managed settings must be a JSON object",
+            ));
+        }
+        self.settings_json(options)?;
         if let Some(models) = &self.fallback_model
             && models
                 .split(',')
@@ -133,7 +185,38 @@ impl Extensions {
         Ok(())
     }
 
-    pub(super) fn args(&self, args: &mut Vec<String>, allowed: &[String]) {
+    pub(crate) fn initialize_fields(&self, options: &ClaudeOptions) -> Result<Map<String, Value>> {
+        let mut fields = Map::new();
+        if !self.agents.is_empty() {
+            fields.insert("agents".into(), serde_json::to_value(&self.agents)?);
+        }
+        if let Some(Skills::Named(names)) = &self.skills {
+            fields.insert("skills".into(), json!(names));
+        }
+        for (key, value) in [
+            ("excludeDynamicSections", self.exclude_dynamic_sections),
+            ("systemPromptSnapshot", self.system_prompt_snapshot),
+            (
+                "forwardSubagentText",
+                self.forward_subagent_text.then_some(true),
+            ),
+        ] {
+            if let Some(value) = value {
+                fields.insert(key.into(), value.into());
+            }
+        }
+        if self.delivery == SettingsDelivery::Initialize {
+            if let Some(settings) = self.settings_json(options)? {
+                fields.insert("settings".into(), settings);
+            }
+            if let Some(settings) = &self.managed_settings {
+                fields.insert("managedSettings".into(), settings.clone());
+            }
+        }
+        Ok(fields)
+    }
+
+    pub(super) fn args(&self, args: &mut Vec<String>, options: &ClaudeOptions) {
         for (flag, value) in [
             ("--fallback-model", self.fallback_model.as_deref()),
             ("--agent", self.agent.as_deref()),
@@ -160,10 +243,32 @@ impl Extensions {
                 args.push(format!("{flag}={}", path.display()));
             }
         }
-        if let Some(settings) = settings_json(self.settings.as_ref(), self.sandbox.as_ref())
-            .expect("settings validated before spawn")
+        if self.delivery == SettingsDelivery::Initialize
+            && (self.settings.is_some()
+                || self.sandbox.is_some()
+                || self.managed_settings.is_some())
         {
-            args.push(format!("--settings={settings}"));
+            args.push("--await-initialize".into());
+        }
+        if let Some(path) = &self.settings_file {
+            args.push(format!("--settings={}", path.display()));
+        } else if self.settings.is_some() || self.sandbox.is_some() {
+            match self.delivery {
+                SettingsDelivery::Initialize => args.push("--initialize-fields=settings".into()),
+                SettingsDelivery::Argv => {
+                    let settings = self
+                        .settings_json(options)
+                        .expect("validated settings")
+                        .expect("inline settings");
+                    args.push(format!("--settings={settings}"));
+                }
+            }
+        }
+        if let Some(settings) = &self.managed_settings {
+            args.push(match self.delivery {
+                SettingsDelivery::Initialize => "--managed-settings-in-initialize".into(),
+                SettingsDelivery::Argv => format!("--managed-settings={settings}"),
+            });
         }
         if let Some(sources) = &self.sources {
             let names: Vec<_> = sources.iter().map(|source| source.as_str()).collect();
@@ -171,7 +276,7 @@ impl Extensions {
         } else if self.skills.is_some() {
             args.push("--setting-sources=user,project".into());
         }
-        let mut allowed = allowed.to_vec();
+        let mut allowed = options.allowed_tools.clone();
         let mut grant = |rule| {
             if !allowed.contains(&rule) {
                 allowed.push(rule);
@@ -238,7 +343,7 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Grant Skill(name) for these exact names. Defaults discovery to the user
+    /// Filter main-session skills and grant Skill(name). Defaults discovery to the user
     /// and project settings unless setting_sources is supplied explicitly.
     pub fn skills(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.0.extensions.skills = Some(Skills::Named(names.into_iter().map(Into::into).collect()));
@@ -275,7 +380,37 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Merge typed sandbox rules over inline settings, preserving existing lists.
+    /// Load a CLI settings file, relative to the CLI cwd. Mutually exclusive
+    /// with inline settings and typed sandbox overrides.
+    pub fn settings_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.0.extensions.settings_file = Some(path.into());
+        self
+    }
+
+    /// Supply restrictive parent policy. Filtering and precedence belong to the CLI.
+    pub fn managed_settings(mut self, settings: Value) -> Self {
+        self.0.extensions.managed_settings = Some(settings);
+        self
+    }
+
+    pub fn settings_delivery(mut self, delivery: SettingsDelivery) -> Self {
+        self.0.extensions.delivery = delivery;
+        self
+    }
+
+    /// Move per-user context out of the Claude Code preset's cached prefix.
+    pub fn exclude_dynamic_sections(mut self, enabled: bool) -> Self {
+        self.0.extensions.exclude_dynamic_sections = Some(enabled);
+        self
+    }
+
+    /// Control reuse of the rendered system prompt on CLIs supporting snapshots.
+    pub fn system_prompt_snapshot(mut self, enabled: bool) -> Self {
+        self.0.extensions.system_prompt_snapshot = Some(enabled);
+        self
+    }
+
+    /// Merge typed sandbox rules over inline settings.
     pub fn sandbox(mut self, sandbox: SandboxSettings) -> Self {
         self.0.extensions.sandbox = Some(sandbox);
         self

@@ -91,7 +91,7 @@ impl ClaudeOptionsBuilder {
     }
 
     pub(super) fn configure_wait(&mut self) {
-        if self.0.wait != Wait::FirstResult && self.0.custom_transport.is_none() {
+        if self.0.needs_session_state() && self.0.custom_transport.is_none() {
             for key in [
                 "CLAUDE_CODE_SDK_READS_SESSION_STATE",
                 "CLAUDE_CODE_BG_TASKS_REPORT_RUNNING",
@@ -105,6 +105,10 @@ impl ClaudeOptionsBuilder {
 }
 
 impl ClaudeOptions {
+    fn needs_session_state(&self) -> bool {
+        self.wait != Wait::FirstResult || self.handlers.needs_bidirectional_input()
+    }
+
     pub(super) fn validate_launch(&self) -> Result<()> {
         if self.max_message_bytes == Some(0) {
             return Err(Error::InvalidOption("max_message_bytes must be positive"));
@@ -121,7 +125,7 @@ impl ClaudeOptions {
                 "custom transports manage their own process and environment and cannot use session mirroring",
             ));
         }
-        if self.wait != Wait::FirstResult
+        if self.needs_session_state()
             && self.custom_transport.is_none()
             && [
                 "CLAUDE_CODE_SDK_READS_SESSION_STATE",
@@ -169,6 +173,13 @@ impl ClaudeOptions {
                     | "--permission-prompt-tool"
                     | "--mcp-config"
                     | "--settings"
+                    | "--initialize-fields"
+                    | "--await-initialize"
+                    | "--managed-settings"
+                    | "--managed-settings-in-initialize"
+                    | "--system-prompt"
+                    | "--system-prompt-file"
+                    | "--await-claim"
                     | "--bare"
                     | "--session-mirror"
                     | "--continue"
@@ -205,10 +216,7 @@ impl ClaudeOptions {
             .servers
             .iter()
             .map(|(name, config)| {
-                if matches!(
-                    config,
-                    McpServerConfig::Sdk(_) | McpServerConfig::ExistingSdk
-                ) {
+                if config.is_sdk() {
                     return Err(Error::InvalidOption("use sdk_mcp_server for SDK servers"));
                 }
                 Ok((name.clone(), config.clone().prepare(name, &mut handlers)?))

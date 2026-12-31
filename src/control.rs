@@ -1,7 +1,7 @@
 //! Multiplex SDK requests, reverse callbacks and application frames on one pipe.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex,
@@ -12,7 +12,7 @@ use std::{
 
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
@@ -20,11 +20,12 @@ use tokio::{
 };
 
 use crate::{
-    ClaudeOptions, ControlError, Error, HookRequest, McpPermissionMode, Message, PermissionMode,
-    Result, ToolPermissionRequest, UserMessage,
+    ClaudeOptions, ContextUsageDetail, ControlError, ElicitationRequest, Error, HookEvent,
+    HookRequest, McpPermissionMode, Message, PermissionMode, ReadFileEncoding, ReloadPluginConfig,
+    Result, ToolPermissionRequest, UpdateSettingsSource, UserMessage,
     error::deadline,
     options::Handlers,
-    sessions::SessionMirror,
+    sessions::{SessionMirror, SessionMirrorError},
     tasks::{Output, TaskTracker},
     transport::{FrameReader, Transport, Writer},
 };
@@ -34,10 +35,27 @@ use crate::{
 pub(crate) enum Request<'a> {
     Initialize {
         hooks: Value,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        agents: &'a BTreeMap<String, crate::AgentDefinition>,
+        #[serde(rename = "sdkMcpServers", skip_serializing_if = "Vec::is_empty")]
+        sdk_mcp_servers: Vec<&'a str>,
+        #[serde(
+            rename = "sdkMcpServerConfigs",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        sdk_mcp_server_configs: BTreeMap<&'a str, Value>,
+        #[serde(flatten)]
+        fields: &'a Map<String, Value>,
     },
-    Interrupt,
+    ClaimSession {
+        cwd: &'a std::path::Path,
+        include_initialize: bool,
+        sdk_mcp_servers: Vec<String>,
+        #[serde(flatten)]
+        options: &'a crate::ClaimOptions,
+    },
+    Interrupt {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        cancel_queued: bool,
+    },
     SetPermissionMode {
         mode: PermissionMode,
     },
@@ -47,6 +65,10 @@ pub(crate) enum Request<'a> {
     McpStatus,
     GetSettings,
     ApplyFlagSettings {
+        settings: &'a Value,
+    },
+    UpdateSettings {
+        source: UpdateSettingsSource,
         settings: &'a Value,
     },
     BackgroundTasks {
@@ -70,6 +92,11 @@ pub(crate) enum Request<'a> {
         server_name: &'a str,
         enabled: bool,
     },
+    McpReadResource {
+        #[serde(rename = "serverName")]
+        server_name: &'a str,
+        uri: &'a str,
+    },
     StopTask {
         task_id: &'a str,
     },
@@ -77,7 +104,31 @@ pub(crate) enum Request<'a> {
         user_message_id: &'a str,
         dry_run: bool,
     },
-    GetContextUsage,
+    GetContextUsage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<ContextUsageDetail>,
+    },
+    ReloadPlugins {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        hold_on_cache_impact: bool,
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        add_plugins: &'a [ReloadPluginConfig],
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        refuse_if_busy: bool,
+    },
+    ReloadSkills,
+    ReloadOutputStyles,
+    ReadFile {
+        path: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encoding: Option<ReadFileEncoding>,
+    },
+    SeedReadState {
+        path: &'a str,
+        mtime: u64,
+    },
     SetMaxThinkingTokens {
         max_thinking_tokens: Option<u32>,
     },
@@ -87,20 +138,28 @@ impl Request<'_> {
     fn operation(&self) -> &'static str {
         match self {
             Self::Initialize { .. } => "initialize",
-            Self::Interrupt => "interrupt",
+            Self::ClaimSession { .. } => "claim_session",
+            Self::Interrupt { .. } => "interrupt",
             Self::SetPermissionMode { .. } => "set_permission_mode",
             Self::SetModel { .. } => "set_model",
             Self::McpStatus => "mcp_status",
             Self::GetSettings => "get_settings",
             Self::ApplyFlagSettings { .. } => "apply_flag_settings",
+            Self::UpdateSettings { .. } => "update_settings",
             Self::BackgroundTasks { .. } => "background_tasks",
             Self::SetMcpPermissionModeOverride { .. } => "set_mcp_permission_mode_override",
             Self::McpSetServers { .. } => "mcp_set_servers",
             Self::McpReconnect { .. } => "mcp_reconnect",
             Self::McpToggle { .. } => "mcp_toggle",
+            Self::McpReadResource { .. } => "mcp_read_resource",
             Self::StopTask { .. } => "stop_task",
             Self::RewindFiles { .. } => "rewind_files",
-            Self::GetContextUsage => "get_context_usage",
+            Self::GetContextUsage { .. } => "get_context_usage",
+            Self::ReloadPlugins { .. } => "reload_plugins",
+            Self::ReloadSkills => "reload_skills",
+            Self::ReloadOutputStyles => "reload_output_styles",
+            Self::ReadFile { .. } => "read_file",
+            Self::SeedReadState { .. } => "seed_read_state",
             Self::SetMaxThinkingTokens { .. } => "set_max_thinking_tokens",
         }
     }
@@ -125,7 +184,39 @@ enum ReplyBody {
     },
 }
 
-type Replies = Mutex<HashMap<String, oneshot::Sender<ReplyBody>>>;
+// Validate initialization before dispatching any replayed callbacks.
+struct InitializeChecks {
+    hooks: bool,
+    block_on_failure: bool,
+    settings: bool,
+    managed_settings: bool,
+}
+
+impl InitializeChecks {
+    fn check(&self, info: &Value) -> Result<()> {
+        if self.hooks && info["hooks_applied"] == false {
+            return Err(Error::Protocol("CLI did not register the requested hooks"));
+        }
+        if self.block_on_failure && info["hook_on_failure_supported"] != true {
+            return Err(Error::Protocol(
+                "CLI does not support blocking on hook failure",
+            ));
+        }
+        if (self.settings && info["settings_applied"] != true)
+            || (self.managed_settings && info["managed_settings_applied"] != true)
+        {
+            return Err(Error::Protocol("CLI did not confirm initialize settings"));
+        }
+        Ok(())
+    }
+}
+
+struct ReplyTarget {
+    tx: oneshot::Sender<Result<ReplyBody>>,
+    initialize: Option<InitializeChecks>,
+}
+
+type Replies = Mutex<HashMap<String, ReplyTarget>>;
 
 /// Registration lives exactly as long as the request future. Its Drop runs on
 /// timeout and external cancellation too. A late response cannot wake a new call.
@@ -135,12 +226,16 @@ struct Registration<'a> {
 }
 
 impl<'a> Registration<'a> {
-    fn new(table: &'a Replies, id: String) -> (Self, oneshot::Receiver<ReplyBody>) {
+    fn new(
+        table: &'a Replies,
+        id: String,
+        initialize: Option<InitializeChecks>,
+    ) -> (Self, oneshot::Receiver<Result<ReplyBody>>) {
         let (tx, rx) = oneshot::channel();
         table
             .lock()
             .expect("reply table poisoned")
-            .insert(id.clone(), tx);
+            .insert(id.clone(), ReplyTarget { tx, initialize });
         (Self { table, id }, rx)
     }
 }
@@ -154,18 +249,47 @@ impl Drop for Registration<'_> {
     }
 }
 
-fn dispatch_reply(table: &Replies, frame: Value) -> Result<()> {
+fn dispatch_reply(table: &Replies, mut frame: Value) -> Result<Vec<Value>> {
+    // Pending approvals are siblings of the payload, and are authoritative
+    // only on a successful reply to a live initialize request.
+    let pending = frame
+        .as_object_mut()
+        .and_then(|m| m.remove("pending_permission_requests"));
     let reply: Reply =
         serde_json::from_value(frame).map_err(|_| Error::Protocol("malformed control_response"))?;
     let sender = table
         .lock()
         .expect("reply table poisoned")
         .remove(&reply.request_id);
-    if let Some(tx) = sender {
-        // The caller may have cancelled after the lookup.
-        let _ = tx.send(reply.body);
+    if let Some(target) = sender {
+        let mut replay = Vec::new();
+        if let (Some(checks), ReplyBody::Success { response }) = (target.initialize, &reply.body) {
+            let checked = checks.check(response).and_then(|()| match pending {
+                None => Ok(Vec::new()),
+                Some(Value::Array(requests))
+                    if requests.iter().all(|request| {
+                        request["type"] == "control_request"
+                            && request["request"]["subtype"] == "can_use_tool"
+                            && request_id(request).is_ok()
+                    }) =>
+                {
+                    Ok(requests)
+                }
+                _ => Err(Error::Protocol("invalid pending permission requests")),
+            });
+            match checked {
+                Ok(requests) => replay = requests,
+                Err(err) => {
+                    let _ = target.tx.send(Err(err.clone()));
+                    return Err(err);
+                }
+            }
+        }
+        if target.tx.send(Ok(reply.body)).is_ok() {
+            return Ok(replay);
+        }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn hook_id(index: usize) -> String {
@@ -185,9 +309,23 @@ fn hook_config(handlers: &Handlers) -> Value {
         if let Some(timeout) = hook.timeout.or(handlers.timeout) {
             matcher["timeout"] = json!(timeout.as_secs_f64());
         }
+        if let Some(policy) = hook.on_failure {
+            matcher["onFailure"] = json!(policy);
+        }
         events.entry(hook.event.as_str()).or_default().push(matcher);
     }
     json!(events)
+}
+
+fn sdk_mcp_init_config(handlers: &Handlers) -> (Vec<&str>, BTreeMap<&str, Value>) {
+    let names: Vec<&str> = handlers.servers.keys().map(String::as_str).collect();
+    let mut configs = BTreeMap::new();
+    for (name, tools) in &handlers.server_tools {
+        if !tools.is_empty() && handlers.servers.contains_key(name) {
+            configs.insert(name.as_str(), json!({ "tools": tools }));
+        }
+    }
+    (names, configs)
 }
 
 type CallbackResult = std::result::Result<Value, &'static str>;
@@ -250,8 +388,36 @@ async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
                 {
                     return Err("hook updatedInput must be a JSON object");
                 }
+                if matches!(
+                    hook.event,
+                    HookEvent::Elicitation | HookEvent::ElicitationResult
+                ) && let Some(content) = specific.extra.get("content")
+                {
+                    if specific.extra.get("action").and_then(Value::as_str) != Some("accept") {
+                        return Err(
+                            "elicitation hook content is only allowed when action is accept",
+                        );
+                    }
+                    if !content.is_object() {
+                        return Err("elicitation hook content must be a JSON object");
+                    }
+                }
             }
             serde_json::to_value(output).map_err(|_| "invalid hook output")
+        }
+        Some("elicitation") => {
+            let req: ElicitationRequest =
+                serde_json::from_value(request).map_err(|_| "invalid elicitation request")?;
+            if req.mcp_server_name.trim().is_empty() {
+                return Err("missing MCP server name in elicitation request");
+            }
+            let Some(callback) = handlers.elicitation.as_ref() else {
+                // Per official TS SDK: unhandled elicitation requests decline automatically.
+                return Ok(json!({ "action": "decline" }));
+            };
+            run_callback(handlers.timeout, callback(req))
+                .await?
+                .into_wire()
         }
         Some("mcp_message") => {
             let name = request["server_name"]
@@ -291,13 +457,18 @@ fn request_id(frame: &Value) -> Result<&str> {
         .ok_or(Error::Protocol("missing control request_id"))
 }
 
+/// Deliver mirror failures before the associated frame without taking the
+/// last inbox slot away from that frame.
+pub(crate) type Packet = (VecDeque<Output>, Output);
+
 /// A single pending delivery lets control traffic pass a saturated inbox.
 /// A second application frame stops pipe reads until the consumer catches up.
 /// The absolute deadline survives cancellation of flush() by select!.
 struct Delivery {
-    sender: mpsc::Sender<Output>,
+    sender: mpsc::Sender<Packet>,
+    diagnostics: VecDeque<Output>,
     timeout: Option<Duration>,
-    waiting: Option<(Output, Instant)>,
+    waiting: Option<(Packet, Instant)>,
 }
 
 impl Delivery {
@@ -316,8 +487,32 @@ impl Delivery {
         Ok(())
     }
 
+    async fn mirror_errors(&mut self, errors: Vec<SessionMirrorError>) -> Result<()> {
+        for event in errors {
+            for message in event.into_system_messages() {
+                self.diagnostics.push_back(Output {
+                    message,
+                    hidden: false,
+                });
+            }
+        }
+        // Bound diagnostics even if the CLI only emits mirror frames.
+        if self.diagnostics.len() >= 64 {
+            self.flush_diagnostics().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_diagnostics(&mut self) -> Result<()> {
+        if let Some(last) = self.diagnostics.pop_back() {
+            self.push(last).await?;
+        }
+        Ok(())
+    }
+
     async fn push(&mut self, message: Output) -> Result<()> {
         self.flush().await?;
+        let message = (std::mem::take(&mut self.diagnostics), message);
         match self.sender.try_send(message) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
@@ -349,41 +544,54 @@ impl Router {
         // stdout reader must never await a callback or a blocked stdin write.
         let mut jobs = JoinSet::<(String, Result<()>)>::new();
         let mut active = HashMap::<String, AbortHandle>::new();
+        let mut replay = Vec::<Value>::new().into_iter();
         loop {
-            let mut frame = tokio::select! {
-                write = async { self.mirror.as_mut().expect("active mirror").flush().await },
-                    if self.mirror.as_ref().is_some_and(SessionMirror::busy) => {
-                    write?;
-                    continue;
-                }
-                delivery = self.messages.flush(), if self.messages.waiting.is_some() => {
-                    delivery?;
-                    continue;
-                }
-                frame = frames.next() => match frame? {
-                    Some(frame) => frame,
-                    None => {
-                        if let Some(mirror) = &mut self.mirror {
-                            mirror.flush().await?;
-                        }
-                        return self.messages.flush().await;
+            let mut frame = if let Some(request) = replay.next() {
+                request
+            } else {
+                tokio::select! {
+                    write = async {
+                        self.mirror
+                            .as_mut()
+                            .expect("active mirror")
+                            .drive_background()
+                            .await
+                    },
+                        if self.mirror.as_ref().is_some_and(SessionMirror::has_background_work) => {
+                        self.messages.mirror_errors(write?).await?;
+                        continue;
                     }
-                },
-                Some(done) = jobs.join_next(), if !jobs.is_empty() => {
-                    match done {
-                        Ok((id, result)) => {
-                            active.remove(&id);
-                            result?;
-                        }
-                        Err(err) if err.is_cancelled() => {}
-                        Err(_) => return Err(Error::TaskFailed),
+                    delivery = self.messages.flush(), if self.messages.waiting.is_some() => {
+                        delivery?;
+                        continue;
                     }
-                    continue;
+                    frame = frames.next() => match frame? {
+                        Some(frame) => frame,
+                        None => {
+                            if let Some(mirror) = &mut self.mirror {
+                                let errors = mirror.flush().await?;
+                                self.messages.mirror_errors(errors).await?;
+                            }
+                            self.messages.flush_diagnostics().await?;
+                            return self.messages.flush().await;
+                        }
+                    },
+                    Some(done) = jobs.join_next(), if !jobs.is_empty() => {
+                        match done {
+                            Ok((id, result)) => {
+                                active.remove(&id);
+                                result?;
+                            }
+                            Err(err) if err.is_cancelled() => {}
+                            Err(_) => return Err(Error::TaskFailed),
+                        }
+                        continue;
+                    }
                 }
             };
             match frame.get("type").and_then(Value::as_str) {
                 Some("control_response") => {
-                    dispatch_reply(&self.pending, frame["response"].take())?
+                    replay = dispatch_reply(&self.pending, frame["response"].take())?.into_iter();
                 }
                 Some("control_cancel_request") => {
                     if let Some(job) = active.remove(request_id(&frame)?) {
@@ -393,9 +601,15 @@ impl Router {
                 Some("control_request") => {
                     let id = request_id(&frame)?.to_owned();
                     if active.contains_key(&id) {
+                        if frame["request"]["subtype"] == "can_use_tool" {
+                            continue;
+                        }
                         return Err(Error::Protocol("duplicate control request_id"));
                     }
-                    let request = frame["request"].take();
+                    let mut request = frame["request"].take();
+                    if request["subtype"] == "can_use_tool" {
+                        request["request_id"] = json!(id);
+                    }
                     // Snapshot at dispatch so a server update never changes an
                     // in-flight call or holds the registry lock over an await.
                     let handlers = self.handlers.borrow().clone();
@@ -415,24 +629,25 @@ impl Router {
                     active.insert(key, task);
                 }
                 Some("transcript_mirror") if self.mirror.is_some() => {
-                    self.mirror
+                    let errors = self
+                        .mirror
                         .as_mut()
                         .expect("active mirror")
                         .enqueue(frame)
                         .await?;
+                    self.messages.mirror_errors(errors).await?;
                 }
                 Some(_) => {
                     let message = Message::try_from(frame)
                         .map_err(|_| Error::Protocol("malformed message payload"))?;
                     let output = self.tasks.track(message)?;
-                    if (output.complete || output.message.is_result())
+                    if (output.message.is_result() || crate::tasks::is_idle_state(&output.message))
                         && let Some(mirror) = &mut self.mirror
                     {
-                        mirror.flush().await?;
+                        let errors = mirror.flush().await?;
+                        self.messages.mirror_errors(errors).await?;
                     }
-                    if !output.hidden || output.complete {
-                        self.messages.push(output).await?;
-                    }
+                    self.messages.push(output).await?;
                 }
                 None => return Err(Error::Protocol("expected a frame with a string type")),
             }
@@ -450,24 +665,26 @@ pub(crate) struct Control {
     pending: Arc<Replies>,
     counter: AtomicU64,
     pub timeout: Duration,
+    initialize_timeout: Duration,
+    initialize_fields: Map<String, Value>,
 }
 
 impl Control {
     pub async fn connect(
         mut options: ClaudeOptions,
-    ) -> Result<(Self, mpsc::Receiver<Output>, Value)> {
+    ) -> Result<(Self, mpsc::Receiver<Packet>, Value)> {
         options.validate()?;
         let mcp_file = options.prepare_mcp()?;
         let mirror = SessionMirror::prepare(&mut options).await?;
         let (messages, rx) = mpsc::channel(options.message_capacity);
         let pending = Arc::new(Replies::default());
         let timeout = options.request_timeout;
-        let init = Request::Initialize {
-            hooks: hook_config(&options.handlers),
-            agents: &options.extensions.agents,
-        };
+        let mut initialize_fields = options.extensions.initialize_fields(&options)?;
+        if options.ask_when_auto_mode_cannot_check {
+            initialize_fields.insert("askWhenAutoModeCannotCheck".into(), true.into());
+        }
         let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
-        let (tracker, tasks) = TaskTracker::new(options.wait);
+        let (tracker, tasks) = TaskTracker::new();
         let router = Router {
             tasks: tracker,
             mirror,
@@ -477,6 +694,7 @@ impl Control {
                 sender: messages,
                 timeout: options.backpressure_timeout,
                 waiting: None,
+                diagnostics: VecDeque::new(),
             },
             timeout,
         };
@@ -491,24 +709,53 @@ impl Control {
             pending,
             counter: AtomicU64::new(1),
             timeout,
+            initialize_timeout: options.initialize_timeout.unwrap_or(timeout),
+            initialize_fields,
         };
-        let info = control
-            .request_with_timeout(init, options.initialize_timeout.unwrap_or(timeout))
-            .await?;
-        if !options.handlers.hooks.is_empty() && info["hooks_applied"] == false {
-            return Err(Error::Protocol("CLI did not register the requested hooks"));
-        }
+        let info = control.initialize(true).await?;
         Ok((control, rx, info))
     }
 
-    pub async fn request(&self, request: Request<'_>) -> Result<Value> {
-        self.request_with_timeout(request, self.timeout).await
+    pub async fn initialize(&self, first: bool) -> Result<Value> {
+        let handlers = self.handlers.borrow().clone();
+        let (sdk_mcp_servers, sdk_mcp_server_configs) = sdk_mcp_init_config(&handlers);
+        let request = Request::Initialize {
+            sdk_mcp_servers,
+            sdk_mcp_server_configs,
+            hooks: hook_config(&handlers),
+            fields: &self.initialize_fields,
+        };
+        let checks = InitializeChecks {
+            hooks: !handlers.hooks.is_empty(),
+            block_on_failure: handlers
+                .hooks
+                .iter()
+                .any(|h| h.on_failure == Some(crate::HookFailure::Block)),
+            settings: first && self.initialize_fields.contains_key("settings"),
+            managed_settings: first && self.initialize_fields.contains_key("managedSettings"),
+        };
+        self.request_with_timeout(request, self.initialize_timeout, Some(checks))
+            .await
     }
 
-    async fn request_with_timeout(&self, request: Request<'_>, timeout: Duration) -> Result<Value> {
+    pub fn has_bidirectional_needs(&self) -> bool {
+        let handlers = self.handlers.borrow();
+        handlers.needs_bidirectional_input()
+    }
+
+    pub async fn request(&self, request: Request<'_>) -> Result<Value> {
+        self.request_with_timeout(request, self.timeout, None).await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        request: Request<'_>,
+        timeout: Duration,
+        checks: Option<InitializeChecks>,
+    ) -> Result<Value> {
         let operation = request.operation();
         let id = format!("req_{}", self.counter.fetch_add(1, Ordering::Relaxed));
-        let (registration, reply) = Registration::new(&self.pending, id);
+        let (registration, reply) = Registration::new(&self.pending, id, checks);
         let frame = json!({
             "type":"control_request",
             "request_id":registration.id,
@@ -519,7 +766,7 @@ impl Control {
                 biased;
                 result = async {
                     self.transport.send(&frame).await?;
-                    match reply.await.map_err(|_| Error::Closed)? {
+                    match reply.await.map_err(|_| Error::Closed)?? {
                         ReplyBody::Success { response } => Ok(response),
                         ReplyBody::Error { error } => Err(Error::ControlRejected {
                             operation, detail: ControlError(error),
@@ -557,9 +804,9 @@ mod tests {
     #[test]
     fn reverse_order_replies_and_cancellation_are_isolated() {
         let table = Replies::default();
-        let (_a, mut a) = Registration::new(&table, "a".into());
-        let (_b, mut b) = Registration::new(&table, "b".into());
-        let (expired, _) = Registration::new(&table, "c".into());
+        let (_a, mut a) = Registration::new(&table, "a".into(), None);
+        let (_b, mut b) = Registration::new(&table, "b".into(), None);
+        let (expired, _) = Registration::new(&table, "c".into(), None);
         drop(expired);
         assert_eq!(table.lock().unwrap().len(), 2);
         dispatch_reply(&table, json!({"subtype":"success","request_id":"c"})).unwrap();
@@ -568,7 +815,7 @@ mod tests {
             json!({"subtype":"error","request_id":"b","error":"denied"}),
         )
         .unwrap();
-        assert!(matches!(b.try_recv(), Ok(ReplyBody::Error {error}) if error == "denied"));
+        assert!(matches!(b.try_recv(), Ok(Ok(ReplyBody::Error {error})) if error == "denied"));
         assert!(matches!(
             a.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -579,14 +826,19 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(a.try_recv(), Ok(ReplyBody::Success {response}) if response["ok"] == true)
+            matches!(a.try_recv(), Ok(Ok(ReplyBody::Success {response})) if response["ok"] == true)
         );
         assert!(table.lock().unwrap().is_empty());
     }
 
     #[test]
     fn requests_follow_the_sdk_wire_format() {
-        assert_eq!(json!(Request::Interrupt), json!({"subtype":"interrupt"}));
+        assert_eq!(
+            json!(Request::Interrupt {
+                cancel_queued: false
+            }),
+            json!({"subtype":"interrupt"})
+        );
         assert_eq!(
             json!(Request::SetModel { model: None }),
             json!({"subtype":"set_model", "model":null})
@@ -600,9 +852,126 @@ mod tests {
         assert_eq!(
             json!(Request::Initialize {
                 hooks: hook_config(&Handlers::default()),
-                agents: &BTreeMap::new(),
+                sdk_mcp_servers: Vec::new(),
+                sdk_mcp_server_configs: BTreeMap::new(),
+                fields: &Map::new(),
             }),
             json!({"subtype":"initialize","hooks":null})
+        );
+        let settings = json!({"outputStyle": "concise"});
+        assert_eq!(
+            json!(Request::UpdateSettings {
+                source: UpdateSettingsSource::LocalSettings,
+                settings: &settings,
+            }),
+            json!({"subtype":"update_settings","source":"localSettings","settings":{"outputStyle":"concise"}})
+        );
+        assert_eq!(
+            json!(Request::GetContextUsage { detail: None }),
+            json!({"subtype":"get_context_usage"})
+        );
+        assert_eq!(
+            json!(Request::GetContextUsage {
+                detail: Some(ContextUsageDetail::Summary)
+            }),
+            json!({"subtype":"get_context_usage","detail":"summary"})
+        );
+        assert_eq!(
+            json!(Request::ReloadPlugins {
+                hold_on_cache_impact: false,
+                add_plugins: &[],
+                refuse_if_busy: false,
+            }),
+            json!({"subtype":"reload_plugins"})
+        );
+        let plugins = [ReloadPluginConfig::local("/plugins/demo").skip_mcp_discovery(true)];
+        assert_eq!(
+            json!(Request::ReloadPlugins {
+                hold_on_cache_impact: true,
+                add_plugins: &plugins,
+                refuse_if_busy: true,
+            }),
+            json!({
+                "subtype":"reload_plugins",
+                "hold_on_cache_impact":true,
+                "add_plugins":[{"type":"local","path":"/plugins/demo","skipMcpDiscovery":true}],
+                "refuse_if_busy":true
+            })
+        );
+        assert_eq!(
+            json!(Request::ReloadSkills),
+            json!({"subtype":"reload_skills"})
+        );
+        assert_eq!(
+            json!(Request::ReloadOutputStyles),
+            json!({"subtype":"reload_output_styles"})
+        );
+        assert_eq!(
+            json!(Request::ReadFile {
+                path: "src/lib.rs",
+                max_bytes: None,
+                encoding: None,
+            }),
+            json!({"subtype":"read_file","path":"src/lib.rs"})
+        );
+        assert_eq!(
+            json!(Request::ReadFile {
+                path: "logo.png",
+                max_bytes: Some(1024),
+                encoding: Some(ReadFileEncoding::Base64),
+            }),
+            json!({"subtype":"read_file","path":"logo.png","max_bytes":1024,"encoding":"base64"})
+        );
+        assert_eq!(
+            json!(Request::SeedReadState {
+                path: "src/lib.rs",
+                mtime: 1710000000000,
+            }),
+            json!({"subtype":"seed_read_state","path":"src/lib.rs","mtime":1710000000000_u64})
+        );
+        assert_eq!(
+            json!(Request::McpReadResource {
+                server_name: "widgets",
+                uri: "ui://widgets/chart",
+            }),
+            json!({"subtype":"mcp_read_resource","serverName":"widgets","uri":"ui://widgets/chart"})
+        );
+
+        let server = crate::McpServer::new("vault", "1.0.0")
+            .unwrap()
+            .always_ask_tool("rotate")
+            .unwrap()
+            .always_deny_tool("wipe")
+            .unwrap();
+        let options = ClaudeOptions::builder()
+            .sdk_mcp_server(server)
+            .ask_when_auto_mode_cannot_check(true)
+            .build();
+        let (sdk_mcp_servers, sdk_mcp_server_configs) = sdk_mcp_init_config(&options.handlers);
+        assert_eq!(
+            json!(Request::Initialize {
+                hooks: hook_config(&options.handlers),
+                sdk_mcp_servers,
+                sdk_mcp_server_configs,
+                fields: &Map::from_iter([(
+                    "askWhenAutoModeCannotCheck".into(),
+                    options.ask_when_auto_mode_cannot_check.into()
+                )]),
+            }),
+            json!({
+                "subtype": "initialize",
+                "hooks": null,
+                "sdkMcpServers": ["vault"],
+                "sdkMcpServerConfigs": {
+                    "vault": {
+                        "tools": [
+                            { "name": "rotate", "permission_policy": "always_ask" },
+                            { "name": "wipe", "permission_policy": "always_deny" }
+                        ]
+                    }
+                },
+                "askWhenAutoModeCannotCheck": true
+            })
         );
     }
 
@@ -668,5 +1037,91 @@ mod tests {
             assert_eq!(reply["response"]["subtype"], "error");
             assert!(!reply.to_string().contains("private"));
         }
+    }
+
+    #[tokio::test]
+    async fn elicitation_callback_and_auto_decline_follow_official_protocol() {
+        let form_request = json!({
+            "subtype": "elicitation",
+            "mcp_server_name": "billing",
+            "message": "Enter workspace slug",
+            "mode": "form",
+            "requested_schema": {
+                "type": "object",
+                "properties": { "slug": { "type": "string" } },
+                "required": ["slug"]
+            },
+            "property_order": ["slug"],
+            "title": "Workspace required",
+            "display_name": "Billing",
+            "description": "Confirm target workspace"
+        });
+
+        // Without on_elicitation, unhandled requests decline automatically.
+        let default_reply = answer(&Handlers::default(), form_request.clone())
+            .await
+            .unwrap();
+        assert_eq!(default_reply, json!({ "action": "decline" }));
+
+        // With on_elicitation, the callback receives typed fields and returns its result.
+        let handlers = ClaudeOptions::builder()
+            .on_elicitation(|req| async move {
+                assert_eq!(req.server_name(), "billing");
+                assert_eq!(req.mode, Some(crate::ElicitationMode::Form));
+                assert_eq!(req.property_order, Some(vec!["slug".to_owned()]));
+                assert_eq!(req.title.as_deref(), Some("Workspace required"));
+                assert_eq!(req.display_name.as_deref(), Some("Billing"));
+                assert_eq!(req.description.as_deref(), Some("Confirm target workspace"));
+                crate::ElicitationResult::accept_with_content(json!({ "slug": "acme" }))
+            })
+            .build()
+            .handlers;
+        let accepted = answer(&handlers, form_request).await.unwrap();
+        assert_eq!(
+            accepted,
+            json!({ "action": "accept", "content": { "slug": "acme" } })
+        );
+
+        // Malformed requests and invalid callback payloads fail cleanly without echoing data.
+        let malformed = json!({
+            "subtype": "elicitation",
+            "mcp_server_name": " ",
+            "message": "secret-token"
+        });
+        let err = answer(&handlers, malformed).await.unwrap_err();
+        assert!(!err.contains("secret-token"));
+
+        let bad_handler = ClaudeOptions::builder()
+            .on_elicitation(|_| async {
+                crate::ElicitationResult::accept_with_content(json!("not-an-object"))
+            })
+            .build()
+            .handlers;
+        let url_request = json!({
+            "subtype": "elicitation",
+            "mcp_server_name": "auth",
+            "message": "Sign in",
+            "mode": "url",
+            "url": "https://example.invalid/login",
+            "elicitation_id": "el_1"
+        });
+        assert!(answer(&bad_handler, url_request).await.is_err());
+
+        // Elicitation hook returning non-object content or content on decline is rejected.
+        let bad_hook = ClaudeOptions::builder()
+            .hook(HookEvent::Elicitation, None, |_| async {
+                HookOutput::elicitation(crate::ElicitationResult {
+                    action: crate::ElicitationAction::Decline,
+                    content: Some(json!({"x": 1})),
+                })
+            })
+            .build()
+            .handlers;
+        let hook_req = json!({
+            "subtype": "hook_callback",
+            "callback_id": "hook_0",
+            "input": { "hook_event_name": "Elicitation" }
+        });
+        assert!(answer(&bad_hook, hook_req).await.is_err());
     }
 }

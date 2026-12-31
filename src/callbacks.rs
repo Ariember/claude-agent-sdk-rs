@@ -1,5 +1,6 @@
 //! Strongly typed callback request and response types for tool permissions and hooks.
 
+mod elicitation;
 mod input;
 mod permissions;
 #[cfg(test)]
@@ -12,8 +13,13 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub use elicitation::*;
 pub use input::*;
 pub use permissions::*;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 /// Incoming control request for tool permission checks (`subtype = "can_use_tool"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,12 +44,29 @@ pub struct ToolPermissionRequest {
     /// Optional subagent identifier if triggered inside a subagent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Optional permission prompt title provided by the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional short display name for the tool action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional human-readable subtitle for the permission UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `true` when auto mode's safety check did not run and the CLI fell back to `can_use_tool`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_mode_unchecked: bool,
     /// Additional unmodeled protocol fields (such as `subtype`).
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
 }
 
 impl ToolPermissionRequest {
+    /// The outer control request ID. Redelivered approvals keep this ID.
+    pub fn request_id(&self) -> Option<&str> {
+        self.extra.get("request_id").and_then(Value::as_str)
+    }
+
     /// Parses `permission_suggestions` into typed [`PermissionSuggestion`] items.
     ///
     /// Returns an empty `Vec` when `permission_suggestions` is absent.
@@ -522,5 +545,30 @@ impl HookOutput {
     pub fn with_hook_specific_output(mut self, output: HookSpecificOutput) -> Self {
         self.hook_specific_output = Some(output);
         self
+    }
+
+    /// Responds to an `Elicitation` hook programmatically before `on_elicitation` runs.
+    pub fn elicitation(result: ElicitationResult) -> Self {
+        Self::elicitation_for(HookEvent::Elicitation, result)
+    }
+
+    /// Overrides the response in an `ElicitationResult` hook before it is sent to the server.
+    pub fn elicitation_result(result: ElicitationResult) -> Self {
+        Self::elicitation_for(HookEvent::ElicitationResult, result)
+    }
+
+    fn elicitation_for(event: HookEvent, result: ElicitationResult) -> Self {
+        let mut specific = HookSpecificOutput::new(event);
+        specific.extra.insert(
+            "action".to_owned(),
+            Value::String(result.action.as_str().to_owned()),
+        );
+        if let Some(content) = result.content {
+            specific.extra.insert("content".to_owned(), content);
+        }
+        Self {
+            hook_specific_output: Some(specific),
+            ..Self::default()
+        }
     }
 }

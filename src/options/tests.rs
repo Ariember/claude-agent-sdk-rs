@@ -71,7 +71,7 @@ fn invalid(builder: ClaudeOptionsBuilder) {
 }
 
 #[test]
-fn default_options_omit_optional_flags_and_checkpoint_env() {
+fn default_options_use_minimal_prompt_and_omit_checkpoint_env() {
     for options in [ClaudeOptions::default(), ClaudeOptions::builder().build()] {
         options.validate().unwrap();
         assert_eq!(
@@ -83,6 +83,7 @@ fn default_options_omit_optional_flags_and_checkpoint_env() {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--system-prompt=",
             ]
         );
         assert!(options.env_override(FILE_CHECKPOINTING_ENV).is_none());
@@ -334,4 +335,91 @@ fn startup_mcp_credentials_stay_off_argv() {
     let path = file.path().to_owned();
     drop(file);
     assert!(!path.exists());
+}
+
+#[test]
+fn permission_prompt_tool_auto_fallback_and_mcp_tool_policies_validate() {
+    let prompt_tool = checked(
+        ClaudeOptions::builder()
+            .permission_prompt_tool_name("mcp__approver__approve")
+            .ask_when_auto_mode_cannot_check(true),
+    );
+    assert!(
+        prompt_tool
+            .args()
+            .contains(&"--permission-prompt-tool=mcp__approver__approve".into())
+    );
+    assert!(prompt_tool.ask_when_auto_mode_cannot_check);
+
+    // Mutually exclusive with can_use_tool; rejects invalid tool names.
+    invalid(
+        ClaudeOptions::builder()
+            .can_use_tool(|_| async { PermissionDecision::allow() })
+            .permission_prompt_tool_name("mcp__approver__approve"),
+    );
+    for bad_name in ["", "  ", "bad name", "bad\nname"] {
+        invalid(ClaudeOptions::builder().permission_prompt_tool_name(bad_name));
+    }
+
+    // Per-tool policies on SDK server and external HTTP server.
+    let sdk = McpServer::new("tools", "1.0.0")
+        .unwrap()
+        .always_ask_tool("approve_me")
+        .unwrap();
+    let opts = checked(ClaudeOptions::builder().sdk_mcp_server(sdk));
+    assert_eq!(
+        opts.handlers.server_tools["tools"],
+        [McpServerToolPolicy::always_ask("approve_me")]
+    );
+
+    // Unregistered SDK server or SDK always_allow fails validation.
+    invalid(
+        ClaudeOptions::builder()
+            .sdk_mcp_server_tool_policies("missing", [McpServerToolPolicy::always_ask("x")]),
+    );
+    invalid(
+        ClaudeOptions::builder()
+            .mcp_server("raw", |_| async { Ok(None) })
+            .sdk_mcp_server_tool_policies("raw", [McpServerToolPolicy::always_allow("x")]),
+    );
+
+    // External HTTP server accepts per-tool policies; stdio rejects them; SDK rejected in external_mcp_server.
+    let http_with_policies = crate::McpServerConfig::Http {
+        url: "https://example.invalid".into(),
+        headers: BTreeMap::new(),
+    }
+    .with_tool_policies([
+        McpServerToolPolicy::always_allow("read")
+            .with_org_max_permission(crate::McpOrgMaxPermission::Ask),
+        McpServerToolPolicy::always_deny("delete"),
+    ]);
+    let mut ext = checked(ClaudeOptions::builder().external_mcp_server("api", http_with_policies));
+    let file = ext.prepare_mcp().unwrap().unwrap();
+    let config: Value = serde_json::from_reader(file.reopen().unwrap()).unwrap();
+    assert_eq!(
+        config["mcpServers"]["api"]["tools"],
+        json!([
+            { "name": "read", "permission_policy": "always_allow", "org_max_permission": "ask" },
+            { "name": "delete", "permission_policy": "always_deny" }
+        ])
+    );
+
+    invalid(
+        ClaudeOptions::builder().external_mcp_server(
+            "bad-stdio",
+            crate::McpServerConfig::Stdio {
+                command: "echo".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            }
+            .with_tool_policies([McpServerToolPolicy::always_ask("x")]),
+        ),
+    );
+    invalid(
+        ClaudeOptions::builder().external_mcp_server(
+            "bad-sdk",
+            crate::McpServerConfig::ExistingSdk
+                .with_tool_policies([McpServerToolPolicy::always_ask("x")]),
+        ),
+    );
 }

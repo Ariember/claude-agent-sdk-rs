@@ -8,10 +8,10 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{SessionInfo, SessionMessage, SessionMessageKind};
+use super::{SessionInfo, SessionMessage, SessionMessageKind, validate_agent_id};
 use crate::{Error, Result};
 
 pub(super) const METADATA_WINDOW: usize = 64 * 1024;
@@ -21,6 +21,12 @@ const MAX_FIRST_PROMPT_CHARS: usize = 200;
 pub(super) enum ChainMode {
     Main,
     Subagent,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SubagentParent {
+    pub(super) parent_tool_use_id: Option<String>,
+    pub(super) parent_agent_id: Option<String>,
 }
 
 pub(super) struct ExtractedMetadata {
@@ -90,9 +96,95 @@ struct InfoBuilder {
     tag: Option<String>,
     created_at: Option<u64>,
     latest_timestamp: Option<u64>,
+    file_size: u64,
 }
 
 impl InfoBuilder {
+    fn from_summary_data(value: &Value) -> Result<Self> {
+        let map = value
+            .as_object()
+            .ok_or(Error::Protocol("invalid session summary data"))?;
+        let opt_str = |key: &str| -> Result<Option<String>> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                _ => Err(Error::Protocol("invalid session summary data")),
+            }
+        };
+        let opt_u64 = |key: &str| -> Result<Option<u64>> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .map(Some)
+                    .ok_or(Error::Protocol("invalid session summary data")),
+            }
+        };
+        let seen_any = match map.get("seen_any") {
+            None => map.contains_key("is_sidechain"),
+            Some(Value::Bool(v)) => *v,
+            _ => return Err(Error::Protocol("invalid session summary data")),
+        };
+        let sidechain = match map.get("is_sidechain") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return Err(Error::Protocol("invalid session summary data")),
+        };
+        Ok(Self {
+            seen_any,
+            sidechain,
+            cwd: opt_str("cwd")?,
+            git_branch: opt_str("git_branch")?,
+            first_prompt: opt_str("first_prompt")?,
+            command: opt_str("command_fallback")?,
+            custom_title: opt_str("custom_title")?,
+            auto_title: opt_str("auto_title")?,
+            last_prompt: opt_str("last_prompt")?,
+            tag: opt_str("tag")?,
+            created_at: opt_u64("created_at")?,
+            latest_timestamp: opt_u64("latest_timestamp")?,
+            file_size: opt_u64("file_size")?.unwrap_or(0),
+        })
+    }
+
+    fn into_summary_data(self) -> Value {
+        let mut map = Map::new();
+        map.insert("seen_any".into(), Value::Bool(self.seen_any));
+        map.insert("is_sidechain".into(), Value::Bool(self.sidechain));
+        map.insert("file_size".into(), json!(self.file_size));
+        if let Some(v) = self.cwd {
+            map.insert("cwd".into(), Value::String(v));
+        }
+        if let Some(v) = self.git_branch {
+            map.insert("git_branch".into(), Value::String(v));
+        }
+        if let Some(v) = self.first_prompt {
+            map.insert("first_prompt".into(), Value::String(v));
+        }
+        if let Some(v) = self.command {
+            map.insert("command_fallback".into(), Value::String(v));
+        }
+        if let Some(v) = self.custom_title {
+            map.insert("custom_title".into(), Value::String(v));
+        }
+        if let Some(v) = self.auto_title {
+            map.insert("auto_title".into(), Value::String(v));
+        }
+        if let Some(v) = self.last_prompt {
+            map.insert("last_prompt".into(), Value::String(v));
+        }
+        if let Some(v) = self.tag {
+            map.insert("tag".into(), Value::String(v));
+        }
+        if let Some(v) = self.created_at {
+            map.insert("created_at".into(), json!(v));
+        }
+        if let Some(v) = self.latest_timestamp {
+            map.insert("latest_timestamp".into(), json!(v));
+        }
+        Value::Object(map)
+    }
+
     fn observe(&mut self, row: &Value) -> Result<()> {
         if !row.is_object() {
             return Err(Error::Protocol("invalid stored transcript entry"));
@@ -128,8 +220,10 @@ impl InfoBuilder {
             Some("tag") => self.tag = field(row, "tag"),
             Some("user")
                 if self.first_prompt.is_none()
-                    && visible(row, ChainMode::Main)
-                    && row.get("toolUseResult").is_none() =>
+                    && conversation(row, ChainMode::Main)
+                    && row["isCompactSummary"] != true
+                    && row.get("toolUseResult").is_none()
+                    && !has_tool_result_block(&row["message"]) =>
             {
                 if let Some(text) = message_text(&row["message"]).map(str::trim) {
                     if let Some(command_name) = text
@@ -147,6 +241,14 @@ impl InfoBuilder {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn observe_serialized(&mut self, row: &Value) -> Result<()> {
+        self.observe(row)?;
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, row)?;
+        self.file_size = self.file_size.saturating_add(counter.0).saturating_add(1);
         Ok(())
     }
 
@@ -224,14 +326,39 @@ pub(super) fn metadata_from_entries(
     last_modified: Option<u64>,
 ) -> Result<ExtractedMetadata> {
     let mut builder = InfoBuilder::default();
-    let mut counter = ByteCounter(0);
     for row in entries {
-        builder.observe(row)?;
-        serde_json::to_writer(&mut counter, row)?;
-        counter.0 = counter.0.saturating_add(1);
+        builder.observe_serialized(row)?;
     }
-    builder.finish(id, counter.0, |latest| {
+    let file_size = builder.file_size;
+    builder.finish(id, file_size, |latest| {
         Ok(last_modified.or(latest).unwrap_or(0))
+    })
+}
+
+pub(super) fn fold_summary_data(prev: Option<&Value>, entries: &[Value]) -> Result<Value> {
+    let mut builder = match prev {
+        Some(data) => InfoBuilder::from_summary_data(data)?,
+        None => InfoBuilder::default(),
+    };
+    for row in entries {
+        builder.observe_serialized(row)?;
+    }
+    Ok(builder.into_summary_data())
+}
+
+pub(super) fn metadata_from_summary_data(
+    data: &Value,
+    id: &str,
+    mtime: u64,
+) -> Result<ExtractedMetadata> {
+    let builder = InfoBuilder::from_summary_data(data)?;
+    let file_size = builder.file_size;
+    builder.finish(id, file_size, |latest| {
+        Ok(if mtime > 0 {
+            mtime
+        } else {
+            latest.unwrap_or(0)
+        })
     })
 }
 
@@ -261,6 +388,14 @@ pub(super) fn message_text(message: &Value) -> Option<&str> {
                 None
             }
         })
+    })
+}
+
+fn has_tool_result_block(message: &Value) -> bool {
+    message["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block["type"].as_str() == Some("tool_result"))
     })
 }
 
@@ -302,24 +437,81 @@ fn in_main_session(entry: &Value) -> bool {
 }
 
 fn conversation(entry: &Value, mode: ChainMode) -> bool {
+    // Compact summaries are intentionally visible because compact_boundary
+    // severs earlier parentUuid links and the summary carries prior context.
     matches!(entry["type"].as_str(), Some("user" | "assistant"))
         && (mode == ChainMode::Subagent || in_main_session(entry))
         && entry["isMeta"] != true
         && entry["isVisibleInTranscriptOnly"] != true
 }
 
-fn visible(entry: &Value, mode: ChainMode) -> bool {
-    conversation(entry, mode) && entry["isCompactSummary"] != true
+pub(super) fn split_agent_metadata(entries: Vec<Value>) -> Result<(Option<Value>, Vec<Value>)> {
+    let mut metadata = None;
+    let mut transcript = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !entry.is_object() {
+            return Err(Error::Protocol("invalid stored transcript entry"));
+        }
+        if entry["type"].as_str() == Some("agent_metadata") {
+            metadata = Some(entry);
+        } else {
+            transcript.push(entry);
+        }
+    }
+    Ok((metadata, transcript))
+}
+
+pub(super) fn parse_subagent_parent(meta: &Value) -> Result<SubagentParent> {
+    let obj = meta
+        .as_object()
+        .ok_or(Error::Protocol("invalid subagent metadata"))?;
+    let parent_tool_use_id = match obj.get("toolUseId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.bytes().any(|b| b == b'\0' || b.is_ascii_control()) {
+                return Err(Error::Protocol("invalid subagent metadata"));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => return Err(Error::Protocol("invalid subagent metadata")),
+    };
+    let parent_agent_id = match obj.get("parentAgentId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_agent_id(trimmed)
+                    .map_err(|_| Error::Protocol("invalid subagent metadata"))?;
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => return Err(Error::Protocol("invalid subagent metadata")),
+    };
+    Ok(SubagentParent {
+        parent_tool_use_id,
+        parent_agent_id,
+    })
 }
 
 pub(super) fn message(
     mut entry: Value,
     session_id: &str,
     mode: ChainMode,
+    subagent_parent: Option<&SubagentParent>,
 ) -> Option<SessionMessage> {
-    if !visible(&entry, mode) {
+    if !conversation(&entry, mode) {
         return None;
     }
+    let parent_tool_use_id = subagent_parent
+        .and_then(|parent| parent.parent_tool_use_id.clone())
+        .or_else(|| field(&entry, "parentToolUseId"));
+    let parent_agent_id = subagent_parent.and_then(|parent| parent.parent_agent_id.clone());
     Some(SessionMessage {
         kind: if entry["type"] == "user" {
             SessionMessageKind::User
@@ -330,7 +522,8 @@ pub(super) fn message(
         uuid: field(&entry, "uuid")?,
         parent_uuid: field(&entry, "parentUuid"),
         timestamp: field(&entry, "timestamp"),
-        parent_tool_use_id: field(&entry, "parentToolUseId"),
+        parent_tool_use_id,
+        parent_agent_id,
         message: entry["message"].take(),
     })
 }
@@ -392,7 +585,7 @@ fn build_chain(
                 "target message not found in session",
             )
         })?;
-        if !visible(&entries[idx], mode) {
+        if !conversation(&entries[idx], mode) {
             return Err(Error::InvalidOption(
                 "fork cutoff must reference a conversation message",
             ));
@@ -447,7 +640,7 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: Ch
         .iter()
         .filter_map(|&i| {
             let row = entries.get(i)?;
-            if row["type"] == "assistant" && visible(row, mode) {
+            if row["type"] == "assistant" && conversation(row, mode) {
                 row["message"]["id"].as_str()
             } else {
                 None
@@ -456,7 +649,7 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: Ch
         .collect();
     let mut tools = HashSet::new();
     for (i, row) in entries.iter().enumerate() {
-        if !visible(row, mode) || row["type"] != "assistant" {
+        if !conversation(row, mode) || row["type"] != "assistant" {
             continue;
         }
         let msg = &row["message"];
@@ -480,7 +673,7 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: Ch
         return;
     }
     for (i, row) in entries.iter().enumerate() {
-        if visible(row, mode)
+        if conversation(row, mode)
             && row["type"] == "user"
             && row["message"]["content"].as_array().is_some_and(|blocks| {
                 blocks.iter().any(|b| {

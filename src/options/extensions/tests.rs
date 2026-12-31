@@ -49,7 +49,7 @@ fn settings_keep_existing_rules_and_do_not_mutate_builder_clones() {
         "language":"chinese", "sandbox":{
             "enabled":true, "failIfUnavailable":true, "autoAllowBashIfSandboxed":false,
             "allowUnsandboxedCommands":false,
-            "network":{"allowedDomains":["a.example","b.example"],"allowLocalBinding":false,"httpProxyPort":9876},
+            "network":{"allowedDomains":["b.example","a.example"],"allowLocalBinding":false,"httpProxyPort":9876},
             "filesystem":{"denyRead":["a","b"]},"excludedCommands":["one"],"ripgrep":{"command":"rg"}
         }
     });
@@ -205,4 +205,19 @@ fn invalid_grants_settings_agents_and_deadlines_are_rejected_before_spawn() {
                 }),
         );
     }
+}
+
+#[test]
+fn settings_paths_remain_paths_and_cannot_hide_inline_policy() {
+    let builder = ClaudeOptions::builder()
+        .settings_file("project configs/settings.json")
+        .settings_delivery(crate::SettingsDelivery::Initialize);
+    let flags = args(builder.clone());
+    assert!(flags.contains(&"--settings=project configs/settings.json".into()));
+    assert!(!flags.iter().any(|s| s.starts_with("--initialize-fields")));
+    invalid(builder.clone().sandbox(SandboxSettings::enabled()));
+    invalid(builder.settings(json!({})));
+    invalid(ClaudeOptions::builder().settings_file("  {}"));
+    invalid(ClaudeOptions::builder().managed_settings(json!([])));
+    invalid(ClaudeOptions::builder().exclude_dynamic_sections(true));
 }

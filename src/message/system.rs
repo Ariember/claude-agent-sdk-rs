@@ -45,6 +45,82 @@ string_enum! {
         Killed => "killed",
         /// Task was stopped before completion.
         Stopped => "stopped",
+        /// Task is currently paused.
+        Paused => "paused",
+    }
+}
+
+string_enum! {
+    /// Progress state reported in [`ControlRequestProgressMessage`].
+    pub enum ControlRequestProgressStatus {
+        /// Worker accepted the control request and started execution.
+        Started => "started",
+        /// Control request is retrying an API call.
+        ApiRetry => "api_retry",
+    }
+}
+
+string_enum! {
+    /// Display severity reported in [`InformationalMessage`].
+    pub enum InformationalLevel {
+        Info => "info",
+        Notice => "notice",
+        Suggestion => "suggestion",
+        Warning => "warning",
+    }
+}
+
+string_enum! {
+    /// Priority reported in [`NotificationMessage`].
+    pub enum NotificationPriority {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        Immediate => "immediate",
+    }
+}
+
+string_enum! {
+    /// Recall mode reported in [`MemoryRecallMessage`].
+    pub enum MemoryRecallMode {
+        Select => "select",
+        Synthesize => "synthesize",
+    }
+}
+
+string_enum! {
+    /// Scope of a recalled memory in [`RecalledMemory`].
+    pub enum MemoryScope {
+        Personal => "personal",
+        Team => "team",
+        Organization => "organization",
+    }
+}
+
+string_enum! {
+    /// Lifecycle status reported in [`PluginInstallMessage`].
+    pub enum PluginInstallStatus {
+        Started => "started",
+        Installed => "installed",
+        Failed => "failed",
+        Completed => "completed",
+    }
+}
+
+string_enum! {
+    /// Direction reported in [`ModelRefusalFallbackMessage`].
+    pub enum ModelRefusalDirection {
+        Retry => "retry",
+        Revert => "revert",
+        Sticky => "sticky",
+    }
+}
+
+string_enum! {
+    /// Scope reported in [`ModelRefusalFallbackMessage`].
+    pub enum ModelRefusalScope {
+        Session => "session",
+        Local => "local",
     }
 }
 
@@ -113,6 +189,34 @@ pub enum SystemEvent {
     ElicitationComplete(ElicitationCompleteMessage),
     /// Local command output frame (`subtype = "local_command_output"`).
     LocalCommandOutput(LocalCommandOutputMessage),
+    /// Background task snapshot replacement (`subtype = "background_tasks_changed"`).
+    BackgroundTasksChanged(BackgroundTasksChangedMessage),
+    /// Slash command / skill list replacement (`subtype = "commands_changed"`).
+    CommandsChanged(CommandsChangedMessage),
+    /// Progress for a long-running control request (`subtype = "control_request_progress"`).
+    ControlRequestProgress(ControlRequestProgressMessage),
+    /// Live thinking-token estimate during redacted thinking (`subtype = "thinking_tokens"`).
+    ThinkingTokens(ThinkingTokensMessage),
+    /// Informational banner emitted by the loop (`subtype = "informational"`).
+    Informational(InformationalMessage),
+    /// Loop-side text notification (`subtype = "notification"`).
+    Notification(NotificationMessage),
+    /// Tool call auto-denied without interactive prompt (`subtype = "permission_denied"`).
+    PermissionDenied(PermissionDeniedMessage),
+    /// Relevant memories surfaced into the turn (`subtype = "memory_recall"`).
+    MemoryRecall(MemoryRecallMessage),
+    /// Headless plugin installation progress (`subtype = "plugin_install"`).
+    PluginInstall(PluginInstallMessage),
+    /// Transcript-mirror batch persistence error (`subtype = "mirror_error"`).
+    MirrorError(MirrorErrorMessage),
+    /// Model refusal retried on a fallback model (`subtype = "model_refusal_fallback"`).
+    ModelRefusalFallback(ModelRefusalFallbackMessage),
+    /// Model refusal with no fallback retry (`subtype = "model_refusal_no_fallback"`).
+    ModelRefusalNoFallback(ModelRefusalNoFallbackMessage),
+    /// Graceful worker teardown notice (`subtype = "worker_shutting_down"`).
+    WorkerShuttingDown(WorkerShuttingDownMessage),
+    /// Disk full / quota error while persisting session state (`subtype = "session_writes_lost"`).
+    SessionWritesLost(SessionWritesLostMessage),
     /// End-of-turn summary frame (`subtype = "post_turn_summary"`).
     PostTurnSummary(PostTurnSummaryMessage),
     /// Forward-compatible unrecognized system subtype preserved verbatim.
@@ -140,6 +244,20 @@ impl SystemEvent {
             Self::HookResponse(_) => "hook_response",
             Self::ElicitationComplete(_) => "elicitation_complete",
             Self::LocalCommandOutput(_) => "local_command_output",
+            Self::BackgroundTasksChanged(_) => "background_tasks_changed",
+            Self::CommandsChanged(_) => "commands_changed",
+            Self::ControlRequestProgress(_) => "control_request_progress",
+            Self::ThinkingTokens(_) => "thinking_tokens",
+            Self::Informational(_) => "informational",
+            Self::Notification(_) => "notification",
+            Self::PermissionDenied(_) => "permission_denied",
+            Self::MemoryRecall(_) => "memory_recall",
+            Self::PluginInstall(_) => "plugin_install",
+            Self::MirrorError(_) => "mirror_error",
+            Self::ModelRefusalFallback(_) => "model_refusal_fallback",
+            Self::ModelRefusalNoFallback(_) => "model_refusal_no_fallback",
+            Self::WorkerShuttingDown(_) => "worker_shutting_down",
+            Self::SessionWritesLost(_) => "session_writes_lost",
             Self::PostTurnSummary(_) => "post_turn_summary",
             Self::Unknown(msg) => msg.subtype.as_str(),
         }
@@ -164,6 +282,20 @@ impl SystemEvent {
             Self::HookResponse(m) => m.session_id.as_deref(),
             Self::ElicitationComplete(m) => m.session_id.as_deref(),
             Self::LocalCommandOutput(m) => m.session_id.as_deref(),
+            Self::BackgroundTasksChanged(m) => m.session_id.as_deref(),
+            Self::CommandsChanged(m) => m.session_id.as_deref(),
+            Self::ControlRequestProgress(m) => m.session_id.as_deref(),
+            Self::ThinkingTokens(m) => m.session_id.as_deref(),
+            Self::Informational(m) => m.session_id.as_deref(),
+            Self::Notification(m) => m.session_id.as_deref(),
+            Self::PermissionDenied(m) => m.session_id.as_deref(),
+            Self::MemoryRecall(m) => m.session_id.as_deref(),
+            Self::PluginInstall(m) => m.session_id.as_deref(),
+            Self::MirrorError(m) => m.session_id.as_deref(),
+            Self::ModelRefusalFallback(m) => m.session_id.as_deref(),
+            Self::ModelRefusalNoFallback(m) => m.session_id.as_deref(),
+            Self::WorkerShuttingDown(m) => m.session_id.as_deref(),
+            Self::SessionWritesLost(m) => m.session_id.as_deref(),
             Self::PostTurnSummary(m) => m.session_id.as_deref(),
             Self::Unknown(m) => m.session_id.as_deref(),
         }
@@ -188,6 +320,20 @@ impl SystemEvent {
             Self::HookResponse(m) => m.uuid.as_deref(),
             Self::ElicitationComplete(m) => m.uuid.as_deref(),
             Self::LocalCommandOutput(m) => m.uuid.as_deref(),
+            Self::BackgroundTasksChanged(m) => m.uuid.as_deref(),
+            Self::CommandsChanged(m) => m.uuid.as_deref(),
+            Self::ControlRequestProgress(m) => m.uuid.as_deref(),
+            Self::ThinkingTokens(m) => m.uuid.as_deref(),
+            Self::Informational(m) => m.uuid.as_deref(),
+            Self::Notification(m) => m.uuid.as_deref(),
+            Self::PermissionDenied(m) => m.uuid.as_deref(),
+            Self::MemoryRecall(m) => m.uuid.as_deref(),
+            Self::PluginInstall(m) => m.uuid.as_deref(),
+            Self::MirrorError(m) => m.uuid.as_deref(),
+            Self::ModelRefusalFallback(m) => m.uuid.as_deref(),
+            Self::ModelRefusalNoFallback(m) => m.uuid.as_deref(),
+            Self::WorkerShuttingDown(m) => m.uuid.as_deref(),
+            Self::SessionWritesLost(m) => m.uuid.as_deref(),
             Self::PostTurnSummary(m) => m.uuid.as_deref(),
             Self::Unknown(m) => m.uuid(),
         }
@@ -225,6 +371,20 @@ impl SystemEvent {
             Self::HookResponse(m) => &m.extra,
             Self::ElicitationComplete(m) => &m.extra,
             Self::LocalCommandOutput(m) => &m.extra,
+            Self::BackgroundTasksChanged(m) => &m.extra,
+            Self::CommandsChanged(m) => &m.extra,
+            Self::ControlRequestProgress(m) => &m.extra,
+            Self::ThinkingTokens(m) => &m.extra,
+            Self::Informational(m) => &m.extra,
+            Self::Notification(m) => &m.extra,
+            Self::PermissionDenied(m) => &m.extra,
+            Self::MemoryRecall(m) => &m.extra,
+            Self::PluginInstall(m) => &m.extra,
+            Self::MirrorError(m) => &m.extra,
+            Self::ModelRefusalFallback(m) => &m.extra,
+            Self::ModelRefusalNoFallback(m) => &m.extra,
+            Self::WorkerShuttingDown(m) => &m.extra,
+            Self::SessionWritesLost(m) => &m.extra,
             Self::PostTurnSummary(m) => &m.extra,
             Self::Unknown(m) => &m.extra,
         }
@@ -310,6 +470,76 @@ impl SystemEvent {
                 "invalid local_command_output system message",
             )
             .map(Self::LocalCommandOutput),
+            "background_tasks_changed" => decode_known(
+                session_id,
+                extra,
+                "invalid background_tasks_changed system message",
+            )
+            .map(Self::BackgroundTasksChanged),
+            "commands_changed" => {
+                decode_known(session_id, extra, "invalid commands_changed system message")
+                    .map(Self::CommandsChanged)
+            }
+            "control_request_progress" => decode_known(
+                session_id,
+                extra,
+                "invalid control_request_progress system message",
+            )
+            .map(Self::ControlRequestProgress),
+            "thinking_tokens" => {
+                decode_known(session_id, extra, "invalid thinking_tokens system message")
+                    .map(Self::ThinkingTokens)
+            }
+            "informational" => {
+                decode_known(session_id, extra, "invalid informational system message")
+                    .map(Self::Informational)
+            }
+            "notification" => {
+                decode_known(session_id, extra, "invalid notification system message")
+                    .map(Self::Notification)
+            }
+            "permission_denied" => decode_known(
+                session_id,
+                extra,
+                "invalid permission_denied system message",
+            )
+            .map(Self::PermissionDenied),
+            "memory_recall" => {
+                decode_known(session_id, extra, "invalid memory_recall system message")
+                    .map(Self::MemoryRecall)
+            }
+            "plugin_install" => {
+                decode_known(session_id, extra, "invalid plugin_install system message")
+                    .map(Self::PluginInstall)
+            }
+            "mirror_error" => {
+                decode_known(session_id, extra, "invalid mirror_error system message")
+                    .map(Self::MirrorError)
+            }
+            "model_refusal_fallback" => decode_known(
+                session_id,
+                extra,
+                "invalid model_refusal_fallback system message",
+            )
+            .map(Self::ModelRefusalFallback),
+            "model_refusal_no_fallback" => decode_known(
+                session_id,
+                extra,
+                "invalid model_refusal_no_fallback system message",
+            )
+            .map(Self::ModelRefusalNoFallback),
+            "worker_shutting_down" => decode_known(
+                session_id,
+                extra,
+                "invalid worker_shutting_down system message",
+            )
+            .map(Self::WorkerShuttingDown),
+            "session_writes_lost" => decode_known(
+                session_id,
+                extra,
+                "invalid session_writes_lost system message",
+            )
+            .map(Self::SessionWritesLost),
             "post_turn_summary" => decode_known(
                 session_id,
                 extra,
@@ -330,6 +560,8 @@ impl SystemEvent {
 pub struct SystemInitMcpServer {
     pub name: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
 }
@@ -340,6 +572,8 @@ pub struct SystemInitPlugin {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
 }
@@ -389,6 +623,8 @@ pub struct SystemInitMessage {
     pub mcp_servers: Option<Vec<SystemInitMcpServer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<Vec<SystemInitPlugin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
 }
@@ -699,6 +935,302 @@ pub struct ElicitationCompleteMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalCommandOutputMessage {
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Slash command / skill metadata shared by [`CommandsChangedMessage`],
+/// [`crate::ReloadPluginsResult`], and [`crate::ReloadSkillsResult`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(rename = "argumentHint", alias = "argument_hint", default)]
+    pub argument_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<bool>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Live background task snapshot entry inside [`BackgroundTasksChangedMessage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundTaskSnapshot {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ambient: Option<bool>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "background_tasks_changed"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundTasksChangedMessage {
+    pub tasks: Vec<BackgroundTaskSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "commands_changed"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandsChangedMessage {
+    pub commands: Vec<SlashCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "control_request_progress"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlRequestProgressMessage {
+    pub request_id: String,
+    pub status: ControlRequestProgressStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_delay_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "thinking_tokens"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThinkingTokensMessage {
+    pub estimated_tokens: u64,
+    pub estimated_tokens_delta: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "informational"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InformationalMessage {
+    pub content: String,
+    pub level: InformationalLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prevent_continuation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "notification"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotificationMessage {
+    pub key: String,
+    pub text: String,
+    pub priority: NotificationPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "permission_denied"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionDeniedMessage {
+    pub tool_name: String,
+    pub tool_use_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Single recalled memory entry inside [`MemoryRecallMessage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecalledMemory {
+    pub path: String,
+    pub scope: MemoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "memory_recall"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecallMessage {
+    pub mode: MemoryRecallMode,
+    pub memories: Vec<RecalledMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "plugin_install"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginInstallMessage {
+    pub status: PluginInstallStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Session-store key carried inside [`MirrorErrorMessage`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirrorErrorKey {
+    #[serde(rename = "projectKey", alias = "project_key")]
+    pub project_key: String,
+    #[serde(rename = "sessionId", alias = "session_id")]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "mirror_error"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirrorErrorMessage {
+    pub error: String,
+    pub key: MirrorErrorKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "model_refusal_fallback"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRefusalFallbackMessage {
+    pub trigger: String,
+    pub direction: ModelRefusalDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ModelRefusalScope>,
+    pub original_model: String,
+    pub fallback_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_refusal_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_refusal_explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retracted_message_uuids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_user_message_uuid: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "model_refusal_no_fallback"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRefusalNoFallbackMessage {
+    pub original_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_refusal_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_refusal_explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_user_message_uuid: Option<String>,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "worker_shutting_down"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerShuttingDownMessage {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// Payload for `subtype = "session_writes_lost"` system messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionWritesLostMessage {
+    pub error_code: String,
+    pub lost: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_session_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,33 +1,69 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+mod spare;
+pub use spare::{ClaimOptions, SpareProcess, prewarm_spare};
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 
 use futures_util::{
     Stream, StreamExt,
     stream::{self, BoxStream},
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::{
     ClaudeOptions, Error, Message, PermissionMode, Result, UserContent, UserMessage,
     UserMessageBody,
     control::{Control, Request},
     error::deadline,
-    tasks::Output,
+    options::Wait,
+    tasks::{FrameEffect, Output, PromptLedger, SessionStateKind, TaskState},
 };
 
 /// A sendable, unpin stream. Use `futures_util::StreamExt::next` to poll it.
 pub type MessageStream<'a> = BoxStream<'a, Result<Message>>;
 
+/// Snapshot of UUID-stamped main-thread prompts at the time of an interrupt.
+#[derive(Clone, serde::Deserialize)]
+pub struct InterruptReceipt {
+    pub still_queued: Vec<String>,
+    pub cancelled: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
 struct Inbox {
-    messages: mpsc::Receiver<Output>,
+    messages: mpsc::Receiver<crate::control::Packet>,
+    buffered: VecDeque<Output>,
+    tasks: TaskState,
     ended: bool,
 }
 
 struct Session {
     control: Control,
     inbox: Mutex<Inbox>,
+    ledger: StdMutex<PromptLedger>,
+    prompt_notify: Notify,
     init: Value,
+    wait: Wait,
     idle_timeout: Option<Duration>,
+}
+
+struct ObservedOutput {
+    output: Output,
+    effect: FrameEffect,
+    bg_busy: bool,
+    unanswered: usize,
+    session_state: Option<SessionStateKind>,
+}
+
+enum NextOrPrompt {
+    PromptArrived,
+    Eof,
+    Item(Box<ObservedOutput>),
 }
 
 /// A live Claude Code connection. Clones share the child, its conversation and
@@ -44,14 +80,20 @@ impl ClaudeClient {
     /// Spawn the local CLI, start the readers and wait for the initialize response.
     pub async fn connect(options: ClaudeOptions) -> Result<Self> {
         let idle_timeout = options.idle_timeout;
+        let wait = options.wait;
         let (control, messages, init) = Control::connect(options).await?;
         Ok(Self(Arc::new(Session {
             control,
             inbox: Mutex::new(Inbox {
                 messages,
+                buffered: VecDeque::new(),
+                tasks: TaskState::default(),
                 ended: false,
             }),
+            ledger: StdMutex::new(PromptLedger::default()),
+            prompt_notify: Notify::new(),
             init,
+            wait,
             idle_timeout,
         })))
     }
@@ -59,6 +101,12 @@ impl ClaudeClient {
     /// Raw initialization metadata, including CLI capabilities. May include account data.
     pub fn initialize_response(&self) -> &Value {
         &self.0.init
+    }
+
+    /// Refresh capabilities and redispatch pending approvals after a transport gap.
+    /// The original initialize_response remains the startup snapshot.
+    pub async fn reinitialize(&self) -> Result<Value> {
+        self.control().initialize(false).await
     }
 
     /// OS process ID at spawn time, or zero for custom transports.
@@ -73,36 +121,150 @@ impl ClaudeClient {
     }
 
     /// Send a complete top-level prompt, preserving caller-supplied IDs.
-    pub async fn send_user_message(&self, mut message: UserMessage) -> Result<()> {
-        stamp(&mut message);
-        self.0.control.send_user(message).await
+    pub async fn send_user_message(&self, message: UserMessage) -> Result<()> {
+        self.send_user_inner(message, false).await
+    }
+
+    async fn send_user_inner(
+        &self,
+        mut message: UserMessage,
+        reject_duplicate: bool,
+    ) -> Result<()> {
+        if message.message.role != "user" || message.parent_tool_use_id.is_some() {
+            return Err(Error::InvalidOption("expected a top-level user prompt"));
+        }
+        let id = stamp(&mut message);
+        {
+            let mut ledger = self.0.ledger.lock().expect("prompt ledger poisoned");
+            if reject_duplicate && ledger.contains(&id) {
+                return Err(Error::InvalidOption("duplicate pending user message UUID"));
+            }
+            ledger.record(id.clone());
+        }
+        // Wake any active receive_response() waiting between turns before the
+        // peer can receive this prompt and emit its init frame.
+        self.0.prompt_notify.notify_waiters();
+        if let Err(err) = self.0.control.send_user(message).await {
+            self.0
+                .ledger
+                .lock()
+                .expect("prompt ledger poisoned")
+                .unrecord(&id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn unanswered_prompts(&self) -> usize {
+        self.0.ledger.lock().expect("prompt ledger poisoned").len()
     }
 
     /// Receive the next application frame. EOF yields the process error once
     /// (if any), then None. Waiting for an idle session has no implicit timeout.
     pub async fn next_message(&self) -> Option<Result<Message>> {
         loop {
-            let output = match self.next_output().await? {
-                Ok(output) => output,
+            let item = match self.next_observed(self.0.wait).await? {
+                Ok(item) => item,
                 Err(err) => return Some(Err(err)),
             };
-            if !output.hidden {
-                return Some(Ok(output.message));
+            if !item.output.hidden {
+                return Some(Ok(item.output.message));
             }
         }
     }
 
-    async fn next_output(&self) -> Option<Result<Output>> {
-        let mut inbox = self.0.inbox.lock().await;
+    async fn recv_observed(&self, inbox: &mut Inbox, wait: Wait) -> Option<Result<ObservedOutput>> {
         if inbox.ended {
             return None;
         }
-        if let Some(message) = inbox.messages.recv().await {
-            return Some(Ok(message));
+        let output = if let Some(item) = inbox.buffered.pop_front() {
+            Some(item)
+        } else {
+            inbox.messages.recv().await.map(|(mut diagnostics, frame)| {
+                if let Some(first) = diagnostics.pop_front() {
+                    diagnostics.push_back(frame);
+                    inbox.buffered = diagnostics;
+                    first
+                } else {
+                    frame
+                }
+            })
+        };
+        if let Some(output) = output {
+            let mut ledger = self.0.ledger.lock().expect("prompt ledger poisoned");
+            let effect = inbox.tasks.observe(&output.message, &mut ledger);
+            let unanswered = ledger.len();
+            drop(ledger);
+            let bg_busy = inbox.tasks.background_busy(wait);
+            let session_state = inbox.tasks.session_state();
+            return Some(Ok(ObservedOutput {
+                output,
+                effect,
+                bg_busy,
+                unanswered,
+                session_state,
+            }));
         }
         let exit = self.0.control.transport.finished().await;
         inbox.ended = true;
         exit.err().map(Err)
+    }
+
+    async fn next_observed(&self, wait: Wait) -> Option<Result<ObservedOutput>> {
+        let mut inbox = self.0.inbox.lock().await;
+        self.recv_observed(&mut inbox, wait).await
+    }
+
+    async fn next_observed_with_timeout(&self, wait: Wait) -> Result<Option<ObservedOutput>> {
+        let read = async {
+            match self.next_observed(wait).await {
+                Some(Ok(item)) => Ok(Some(item)),
+                Some(Err(err)) => Err(err),
+                None => Ok(None),
+            }
+        };
+        match self.0.idle_timeout {
+            Some(timeout) => deadline("receive_response", timeout, read).await,
+            None => read.await,
+        }
+    }
+
+    async fn next_observed_or_prompt(
+        &self,
+        wait: Wait,
+        stop: impl Fn() -> bool,
+    ) -> Result<NextOrPrompt> {
+        let read = async {
+            let mut inbox = self.0.inbox.lock().await;
+            loop {
+                let notified = self.0.prompt_notify.notified();
+                tokio::pin!(notified);
+                // Register before checking stop() so a concurrent send cannot miss wakeup.
+                notified.as_mut().enable();
+                if stop() {
+                    return Ok(NextOrPrompt::PromptArrived);
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        if stop() {
+                            return Ok(NextOrPrompt::PromptArrived);
+                        }
+                    }
+                    item = self.recv_observed(&mut inbox, wait) => {
+                        return match item {
+                            Some(Ok(item)) => Ok(NextOrPrompt::Item(Box::new(item))),
+                            Some(Err(err)) => Err(err),
+                            None => Ok(NextOrPrompt::Eof),
+                        };
+                    }
+                }
+            }
+        };
+        match self.0.idle_timeout {
+            Some(timeout) => deadline("receive_response", timeout, read).await,
+            None => read.await,
+        }
     }
 
     /// Read continuously across turns until the connection closes.
@@ -113,35 +275,44 @@ impl ClaudeClient {
         .boxed()
     }
 
-    async fn turn_item(&self) -> Result<Output> {
-        let read = async {
-            self.next_output()
-                .await
-                .unwrap_or(Err(Error::MissingResult))
-        };
-        match self.0.idle_timeout {
-            Some(timeout) => deadline("receive_response", timeout, read).await,
-            None => read.await,
-        }
-    }
-
     /// Read one response, including any requested background follow-up turns.
     pub fn receive_response(&self) -> MessageStream<'_> {
-        stream::try_unfold(Some(self), |state| async move {
-            let Some(client) = state else { return Ok(None) };
-            let output = client.turn_item().await?;
-            if output.hidden {
-                return Ok(None);
-            }
-            Ok(Some((output.message, (!output.complete).then_some(client))))
+        let state = ResponseState {
+            client: self,
+            waiting: false,
+            turn_open: false,
+            answered: false,
+            had_own_prompt: self.unanswered_prompts() > 0,
+            done: false,
+        };
+        stream::try_unfold(state, |mut state| async move {
+            Ok(state.next().await?.map(|message| (message, state)))
         })
         .boxed()
     }
 
     /// Ask the running turn to stop. The turn's final messages remain in the inbox.
     pub async fn interrupt(&self) -> Result<()> {
-        self.0.control.request(Request::Interrupt).await?;
+        self.interrupt_with_receipt(false).await?;
         Ok(())
+    }
+
+    /// Ask to cancel queued prompts too when requested. A legacy CLI may
+    /// return no receipt. Never infer cancellation from a missing receipt.
+    pub async fn interrupt_with_receipt(
+        &self,
+        cancel_queued: bool,
+    ) -> Result<Option<InterruptReceipt>> {
+        let reply = self
+            .control()
+            .request(Request::Interrupt { cancel_queued })
+            .await?;
+        if reply.is_null() || reply.as_object().is_some_and(|m| m.is_empty()) {
+            return Ok(None);
+        }
+        serde_json::from_value(reply)
+            .map(Some)
+            .map_err(|_| Error::Protocol("invalid interrupt receipt"))
     }
 
     /// Switch the model for subsequent generation on this connection.
@@ -191,6 +362,108 @@ impl ClaudeClient {
     pub async fn close(&self) -> Result<()> {
         self.0.control.transport.begin_close();
         self.0.control.transport.finished().await
+    }
+}
+
+struct ResponseState<'a> {
+    client: &'a ClaudeClient,
+    waiting: bool,
+    turn_open: bool,
+    answered: bool,
+    had_own_prompt: bool,
+    done: bool,
+}
+
+impl ResponseState<'_> {
+    fn later_prompt_pending(&self) -> bool {
+        (self.answered || !self.had_own_prompt) && self.client.unanswered_prompts() > 0
+    }
+
+    async fn next(&mut self) -> Result<Option<Message>> {
+        let wait = self.client.0.wait;
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            if wait != Wait::FirstResult
+                && self.waiting
+                && !self.turn_open
+                && self.later_prompt_pending()
+            {
+                self.done = true;
+                return Ok(None);
+            }
+
+            let item = if wait != Wait::FirstResult && self.waiting && !self.turn_open {
+                match self
+                    .client
+                    .next_observed_or_prompt(wait, || self.later_prompt_pending())
+                    .await?
+                {
+                    NextOrPrompt::PromptArrived => {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    NextOrPrompt::Eof => {
+                        self.done = true;
+                        if self.answered || !self.had_own_prompt {
+                            return Ok(None);
+                        }
+                        return Err(Error::MissingResult);
+                    }
+                    NextOrPrompt::Item(item) => *item,
+                }
+            } else {
+                match self.client.next_observed_with_timeout(wait).await? {
+                    Some(item) => item,
+                    None => {
+                        self.done = true;
+                        return Err(Error::MissingResult);
+                    }
+                }
+            };
+
+            if wait == Wait::FirstResult {
+                if item.effect.is_result {
+                    self.done = true;
+                }
+                if !item.output.hidden {
+                    return Ok(Some(item.output.message));
+                }
+                continue;
+            }
+
+            if item.effect.is_result {
+                self.answered = self.answered || item.effect.result_answered;
+                self.turn_open = false;
+                let more_prompts = item.unanswered > 0 || item.effect.queued_turns > 0;
+                if (self.answered && more_prompts) || (!item.bg_busy && !more_prompts) {
+                    self.done = true;
+                } else {
+                    self.waiting = true;
+                }
+            } else if item.effect.starts_main_turn {
+                if self.waiting {
+                    self.turn_open = true;
+                }
+            } else if (item.effect.session_state_changed
+                || item.effect.task_settled
+                || item.effect.prompt_lifecycle)
+                && self.waiting
+                && !self.turn_open
+                && !item.bg_busy
+                && (self.answered || item.unanswered == 0)
+            {
+                self.done = true;
+            }
+
+            if !item.output.hidden {
+                return Ok(Some(item.output.message));
+            }
+            if self.done {
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -268,10 +541,15 @@ impl PrewarmedClient {
         let mut state = Query {
             client: self.0,
             input: None,
-            pending: VecDeque::new(),
             started: false,
-            complete: false,
+            waits_without_prompt: false,
+            saw_result: false,
+            turn_open: false,
+            bg_busy: false,
+            queued_turns: 0,
+            session_state: None,
             closing: false,
+            drain_on_close: false,
         };
         match input.into() {
             QueryInput::Single(message) => state.send(message).await?,
@@ -291,42 +569,92 @@ const MAX_PENDING_PROMPTS: usize = 64;
 struct Query {
     client: ClaudeClient,
     input: Option<BoxStream<'static, Result<UserMessage>>>,
-    pending: VecDeque<String>,
     started: bool,
-    complete: bool,
+    waits_without_prompt: bool,
+    saw_result: bool,
+    turn_open: bool,
+    bg_busy: bool,
+    queued_turns: u64,
+    session_state: Option<SessionStateKind>,
     closing: bool,
+    drain_on_close: bool,
 }
 
 impl Query {
-    async fn send(&mut self, mut message: UserMessage) -> Result<()> {
-        let id = stamp(&mut message);
-        if self.pending.contains(&id) {
-            return Err(Error::InvalidOption("duplicate pending user message UUID"));
+    fn effective_wait(&self) -> Wait {
+        match (
+            self.client.0.wait,
+            self.client.control().has_bidirectional_needs(),
+        ) {
+            (Wait::FirstResult, true) => Wait::Agents,
+            (wait, _) => wait,
         }
-        self.client.control().send_user(message).await?;
+    }
+
+    async fn send(&mut self, message: UserMessage) -> Result<()> {
+        self.client.send_user_inner(message, true).await?;
         self.started = true;
-        self.pending.push_back(id);
-        self.complete = false;
         Ok(())
     }
 
-    fn account(&mut self, message: &Message) {
-        let Message::Result(result) = message else {
-            return;
-        };
-        let fields = &result.extra;
-        // A CLI may combine several prompts in a single turn. Follow-up
-        // results originating from tasks do not acknowledge another prompt.
-        if let Some(ids) = fields.get("user_message_uuids").and_then(Value::as_array) {
-            self.pending.retain(|id| !ids.iter().any(|sent| sent == id));
-        } else if let Some(id) = fields.get("user_message_uuid").and_then(Value::as_str) {
-            self.pending.retain(|pending| pending != id);
-        } else if fields
-            .get("origin")
-            .and_then(|o| o["kind"].as_str())
-            .is_none_or(|kind| kind == "human")
-        {
-            self.pending.pop_front();
+    async fn cli_has_run_under_way(&mut self, wait: Wait) -> bool {
+        if self.turn_open {
+            return true;
+        }
+        let inbox = self.client.0.inbox.lock().await;
+        if inbox.tasks.background_busy(wait) {
+            return true;
+        }
+        if let Some(state) = inbox.tasks.session_state() {
+            return matches!(
+                state,
+                SessionStateKind::Running | SessionStateKind::RequiresAction
+            );
+        }
+        drop(inbox);
+        let init = self.client.initialize_response();
+        init.get("resumes_deferred_tool") == Some(&Value::Bool(true))
+            || matches!(
+                init.get("session_state").and_then(Value::as_str),
+                Some("running" | "requires_action")
+            )
+    }
+
+    fn expecting_output(&self) -> bool {
+        self.client.unanswered_prompts() > 0
+            || self.turn_open
+            || self.bg_busy
+            || self.queued_turns > 0
+            || (self.waits_without_prompt
+                && !self.saw_result
+                && self.session_state != Some(SessionStateKind::Idle))
+    }
+
+    fn can_close(&self) -> bool {
+        self.input.is_none()
+            && self.client.unanswered_prompts() == 0
+            && !self.turn_open
+            && !self.bg_busy
+            && self.queued_turns == 0
+            && (self.started
+                || !self.waits_without_prompt
+                || self.saw_result
+                || self.session_state == Some(SessionStateKind::Idle))
+    }
+
+    async fn read_next(
+        client: &ClaudeClient,
+        wait: Wait,
+        with_timeout: bool,
+    ) -> Result<Option<ObservedOutput>> {
+        if with_timeout {
+            client.next_observed_with_timeout(wait).await
+        } else {
+            match client.next_observed(wait).await {
+                Some(Ok(item)) => Ok(Some(item)),
+                Some(Err(err)) => Err(err),
+                None => Ok(None),
+            }
         }
     }
 
@@ -336,36 +664,90 @@ impl Query {
                 self.client.close().await?;
                 return Ok(None);
             }
-            let output = if let Some(input) = &mut self.input {
+            let wait = self.effective_wait();
+            if self.drain_on_close {
+                match self.client.next_observed(wait).await {
+                    Some(Ok(item)) => {
+                        if !item.output.hidden {
+                            return Ok(Some(item.output.message));
+                        }
+                        continue;
+                    }
+                    Some(Err(err)) => return Err(err),
+                    None => return Ok(None),
+                }
+            }
+
+            let expecting = self.expecting_output();
+            let item = if let Some(input) = &mut self.input {
+                let can_send = self.client.unanswered_prompts() < MAX_PENDING_PROMPTS;
                 tokio::select! {
-                    item = input.next(), if self.pending.len() < MAX_PENDING_PROMPTS => {
+                    item = input.next(), if can_send => {
                         match item {
                             Some(item) => self.send(item?).await?,
                             None => {
                                 self.input = None;
                                 if !self.started {
-                                    return Err(Error::InvalidOption("empty query input stream"));
-                                }
-                                if self.complete && self.pending.is_empty() {
+                                    if self.cli_has_run_under_way(wait).await {
+                                        self.waits_without_prompt = true;
+                                    } else {
+                                        self.client.control().transport.begin_close();
+                                        self.drain_on_close = true;
+                                    }
+                                } else if self.can_close() {
+                                    self.client.control().transport.begin_close();
                                     self.closing = true;
                                 }
                             }
                         }
                         continue;
                     }
-                    output = self.client.turn_item(), if self.started && (!self.complete || !self.pending.is_empty()) => output?,
+                    received = Self::read_next(&self.client, wait, expecting) => match received? {
+                        Some(item) => item,
+                        None => {
+                            if expecting {
+                                return Err(Error::MissingResult);
+                            }
+                            return Ok(None);
+                        }
+                    },
                 }
             } else {
-                self.client.turn_item().await?
+                match Self::read_next(&self.client, wait, true).await? {
+                    Some(item) => item,
+                    None => {
+                        if self.client.unanswered_prompts() == 0
+                            && !self.turn_open
+                            && self.queued_turns == 0
+                            && (self.saw_result || !self.started)
+                        {
+                            return Ok(None);
+                        }
+                        return Err(Error::MissingResult);
+                    }
+                }
             };
-            self.account(&output.message);
-            self.complete = output.complete;
-            if self.complete && self.pending.is_empty() && self.input.is_none() {
+
+            self.bg_busy = item.bg_busy;
+            self.session_state = item.session_state;
+            if item.effect.is_result {
+                self.saw_result = true;
+                self.turn_open = false;
+                self.queued_turns = item.effect.queued_turns;
+            } else if item.effect.starts_main_turn {
+                self.turn_open = true;
+            } else if item.effect.session_state_changed
+                && self.session_state == Some(SessionStateKind::Idle)
+            {
+                self.queued_turns = 0;
+            }
+
+            if self.can_close() {
                 self.client.control().transport.begin_close();
                 self.closing = true;
             }
-            if !output.hidden {
-                return Ok(Some(output.message));
+            if !item.output.hidden {
+                return Ok(Some(item.output.message));
             }
         }
     }

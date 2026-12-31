@@ -1077,3 +1077,280 @@ fn message_session_id_covers_unknown_frames() {
     .unwrap();
     assert_eq!(unknown.session_id(), Some("sess-future"));
 }
+
+#[test]
+fn result_message_user_message_uuids_roundtrip() {
+    let raw = json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "session_id": "sess-uuids",
+        "result": "done",
+        "user_message_uuid": "u-2",
+        "user_message_uuids": ["u-1", "u-2"]
+    });
+    let msg: Message = serde_json::from_value(raw).unwrap();
+    let Message::Result(res) = &msg else {
+        panic!("expected ResultMessage");
+    };
+    assert_eq!(
+        res.user_message_uuids,
+        Some(vec!["u-1".to_owned(), "u-2".to_owned()])
+    );
+    assert!(!res.extra.contains_key("user_message_uuids"));
+    assert_eq!(res.extra.get("user_message_uuid"), Some(&json!("u-2")));
+
+    let encoded = serde_json::to_value(&msg).unwrap();
+    assert_eq!(encoded["user_message_uuids"], json!(["u-1", "u-2"]));
+    assert_eq!(serde_json::from_value::<Message>(encoded).unwrap(), msg);
+}
+
+#[test]
+fn s12_system_events_roundtrip_and_preserve_unknown_fields() {
+    let samples = [
+        json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "session_id": "s1",
+            "uuid": "u-bg",
+            "tasks": [{
+                "task_id": "t-1",
+                "run_id": "r-1",
+                "task_type": "local_agent",
+                "subagent_type": "Explore",
+                "description": "Scan repo",
+                "parent_task_id": "t-0",
+                "ambient": false,
+                "accepts_messages": true
+            }],
+            "future_bg": 1
+        }),
+        json!({
+            "type": "system",
+            "subtype": "commands_changed",
+            "session_id": "s1",
+            "uuid": "u-cmd",
+            "commands": [{
+                "name": "review",
+                "description": "Review diff",
+                "argumentHint": "<path>",
+                "aliases": ["rv"],
+                "builtin": false,
+                "future_cmd": "x"
+            }]
+        }),
+        json!({
+            "type": "system",
+            "subtype": "control_request_progress",
+            "session_id": "s1",
+            "uuid": "u-crp",
+            "request_id": "req_9",
+            "status": "api_retry",
+            "attempt": 1,
+            "max_retries": 3,
+            "retry_delay_ms": 250.5,
+            "error_status": 529
+        }),
+        json!({
+            "type": "system",
+            "subtype": "thinking_tokens",
+            "session_id": "s1",
+            "uuid": "u-tt",
+            "estimated_tokens": 1200,
+            "estimated_tokens_delta": 150,
+            "user_message_uuid": "um-1"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "informational",
+            "session_id": "s1",
+            "uuid": "u-info",
+            "content": "Hook feedback",
+            "level": "warning",
+            "tool_use_id": "toolu_1",
+            "prevent_continuation": true,
+            "tag": "hook"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "notification",
+            "session_id": "s1",
+            "uuid": "u-notif",
+            "key": "k1",
+            "text": "Saved",
+            "priority": "immediate",
+            "color": "green",
+            "timeout_ms": 3000
+        }),
+        json!({
+            "type": "system",
+            "subtype": "permission_denied",
+            "session_id": "s1",
+            "uuid": "u-pd",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_2",
+            "agent_id": "ag-1",
+            "decision_reason_type": "rule",
+            "decision_reason": "deny rule",
+            "message": "Blocked"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "memory_recall",
+            "session_id": "s1",
+            "uuid": "u-mem",
+            "mode": "synthesize",
+            "memories": [{
+                "path": "<synthesis:/repo>",
+                "scope": "organization",
+                "content": "Remember rule",
+                "score": 0.9
+            }]
+        }),
+        json!({
+            "type": "system",
+            "subtype": "plugin_install",
+            "session_id": "s1",
+            "uuid": "u-pi",
+            "status": "installed",
+            "name": "demo@market"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "mirror_error",
+            "session_id": "s1",
+            "uuid": "u-me",
+            "error": "append timed out",
+            "key": {
+                "projectKey": "proj",
+                "sessionId": "s1",
+                "subpath": "subagents/agent-1"
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "model_refusal_fallback",
+            "session_id": "s1",
+            "uuid": "u-mrf",
+            "trigger": "refusal",
+            "direction": "retry",
+            "scope": "local",
+            "original_model": "m1",
+            "fallback_model": "m2",
+            "request_id": "req_a",
+            "api_refusal_category": "cyber",
+            "retracted_message_uuids": ["m-1"],
+            "refused_user_message_uuid": "um-1",
+            "content": "Retried on fallback"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "model_refusal_no_fallback",
+            "session_id": "s1",
+            "uuid": "u-mrnf",
+            "original_model": "m1",
+            "request_id": null,
+            "content": "No fallback configured"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "worker_shutting_down",
+            "session_id": "s1",
+            "uuid": "u-wsd",
+            "reason": "host_exit"
+        }),
+        json!({
+            "type": "system",
+            "subtype": "session_writes_lost",
+            "session_id": "s1",
+            "uuid": "u-swl",
+            "error_code": "ENOSPC",
+            "lost": ["transcript", "global_config"],
+            "transcript_session_ids": ["s1"]
+        }),
+    ];
+
+    for raw in samples {
+        let Message::System(sys) = serde_json::from_value(raw.clone()).unwrap() else {
+            panic!("expected SystemMessage for {raw}");
+        };
+        let typed = sys.typed().unwrap();
+        assert_eq!(typed.subtype(), raw["subtype"].as_str().unwrap());
+        assert_eq!(typed.session_id(), Some("s1"));
+        assert_eq!(typed.uuid(), raw["uuid"].as_str());
+        assert!(!matches!(typed, SystemEvent::Unknown(_)));
+
+        let encoded = serde_json::to_value(&typed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SystemEvent>(encoded).unwrap(),
+            typed
+        );
+        let roundtrip_sys = SystemMessage::try_from(typed).unwrap();
+        // Skip null-optional comparison where skip_serializing_if omits null fields.
+        assert_eq!(roundtrip_sys.typed().unwrap(), sys.typed().unwrap());
+    }
+
+    // Open enums accept unrecognized future wire values and init exposes capabilities.
+    let future_info: SystemEvent = serde_json::from_value(json!({
+        "subtype": "informational",
+        "content": "hi",
+        "level": "banner_v2"
+    }))
+    .unwrap();
+    assert!(matches!(
+        future_info,
+        SystemEvent::Informational(InformationalMessage {
+            level: InformationalLevel::Other(ref v),
+            ..
+        }) if v == "banner_v2"
+    ));
+
+    let init: SystemEvent = serde_json::from_value(json!({
+        "subtype": "init",
+        "capabilities": ["mcp_read_resource_v1", "reload_plugins_refuse_if_busy_v1"],
+        "mcp_servers": [{"name": "s", "status": "connected", "source": "sdk"}],
+        "plugins": [{"name": "p", "path": "/p", "version": "0.1.0"}]
+    }))
+    .unwrap();
+    let SystemEvent::Init(init) = init else {
+        panic!("expected Init");
+    };
+    assert_eq!(
+        init.capabilities.as_deref(),
+        Some(
+            &[
+                "mcp_read_resource_v1".to_owned(),
+                "reload_plugins_refuse_if_busy_v1".to_owned()
+            ][..]
+        )
+    );
+    assert_eq!(init.mcp_servers.unwrap()[0].source.as_deref(), Some("sdk"));
+    assert_eq!(init.plugins.unwrap()[0].version.as_deref(), Some("0.1.0"));
+
+    // Malformed new system subtypes fail without leaking payload secrets.
+    let secret = "sk-do-not-leak-s12";
+    for bad in [
+        json!({"subtype": "background_tasks_changed", "tasks": secret}),
+        json!({"subtype": "commands_changed", "commands": secret}),
+        json!({"subtype": "control_request_progress", "request_id": secret}),
+        json!({"subtype": "thinking_tokens", "estimated_tokens": secret}),
+        json!({"subtype": "informational", "content": secret}),
+        json!({"subtype": "notification", "key": secret}),
+        json!({"subtype": "permission_denied", "tool_name": secret}),
+        json!({"subtype": "memory_recall", "mode": "select", "memories": secret}),
+        json!({"subtype": "plugin_install", "name": secret}),
+        json!({"subtype": "mirror_error", "error": secret}),
+        json!({"subtype": "model_refusal_fallback", "trigger": secret}),
+        json!({"subtype": "model_refusal_no_fallback", "original_model": secret}),
+        json!({"subtype": "worker_shutting_down", "secret": secret}),
+        json!({"subtype": "session_writes_lost", "error_code": secret}),
+    ] {
+        let sys: SystemMessage = serde_json::from_value(bad.clone()).unwrap();
+        let err = sys.typed().unwrap_err();
+        assert!(
+            matches!(err, Error::Protocol(_)),
+            "expected Protocol error for {bad}"
+        );
+        assert!(!format!("{err:?} {err}").contains(secret));
+    }
+}

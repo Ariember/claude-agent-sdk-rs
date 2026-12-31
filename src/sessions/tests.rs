@@ -421,8 +421,15 @@ fn get_session_messages_respects_compact_boundary_and_reports_corrupt_json() {
     let msgs = store
         .get_session_messages(SID_A, SessionQuery::default())
         .unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].uuid, MSG_4);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].uuid, MSG_3);
+    assert_eq!(msgs[0].text(), Some("Summary of earlier turns"));
+    assert_eq!(msgs[1].uuid, MSG_4);
+    assert_eq!(msgs[1].text(), Some("After compact"));
+
+    // First prompt extraction still skips compact summary entries.
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.first_prompt.as_deref(), Some("Before compact"));
 
     // Corrupt JSON must report a redacted Error::Json rather than being swallowed.
     fs::write(
@@ -704,9 +711,11 @@ fn fork_session_handles_compact_boundary_and_default_title() {
     let msgs = store
         .get_session_messages(&fork.session_id, SessionQuery::default())
         .unwrap();
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0].text(), Some("Post compact question"));
-    assert_eq!(msgs[1].text(), Some("Post compact answer"));
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[0].text(), Some("Compacted context"));
+    assert_eq!(msgs[1].text(), Some("Post compact question"));
+    assert_eq!(msgs[2].text(), Some("Post compact answer"));
+    assert_eq!(info.first_prompt.as_deref(), Some("Post compact question"));
 }
 
 #[test]
@@ -1576,13 +1585,15 @@ fn local_subagents_list_and_reconstruct_sidechain_history_with_pagination() {
         vec![tool_1, tool_2]
     );
 
-    // Subagent alpha respects compact_boundary and hides isCompactSummary.
+    // Subagent alpha respects compact_boundary while keeping isCompactSummary visible.
     let alpha_msgs = store
         .get_subagent_messages(SID_A, "alpha", SessionQuery::default().directory(&workdir))
         .unwrap();
-    assert_eq!(alpha_msgs.len(), 1);
-    assert_eq!(alpha_msgs[0].uuid, MSG_4);
-    assert_eq!(alpha_msgs[0].text(), Some("After compact"));
+    assert_eq!(alpha_msgs.len(), 2);
+    assert_eq!(alpha_msgs[0].uuid, MSG_3);
+    assert_eq!(alpha_msgs[0].text(), Some("Compact summary"));
+    assert_eq!(alpha_msgs[1].uuid, MSG_4);
+    assert_eq!(alpha_msgs[1].text(), Some("After compact"));
 }
 
 #[test]
@@ -1812,4 +1823,887 @@ async fn external_store_batch_keys_and_minimal_adapter_support() {
             operation: "list_projects"
         })
     ));
+}
+
+#[tokio::test]
+async fn compact_summary_visible_while_internal_flags_remain_filtered() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("compact-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let norm = normalize_directory(&repo).unwrap();
+
+    let rows = vec![
+        json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": MSG_1,
+            "parentUuid": null,
+            "sessionId": SID_A,
+            "cwd": norm,
+            "timestamp": "2026-03-15T10:00:00.000Z"
+        }),
+        json!({
+            "type": "user",
+            "uuid": MSG_2,
+            "parentUuid": MSG_1,
+            "sessionId": SID_A,
+            "cwd": norm,
+            "timestamp": "2026-03-15T10:00:01.000Z",
+            "isCompactSummary": true,
+            "message": { "role": "user", "content": "Visible compact summary" }
+        }),
+        json!({
+            "type": "user",
+            "uuid": MSG_3,
+            "parentUuid": MSG_2,
+            "sessionId": SID_A,
+            "isMeta": true,
+            "isCompactSummary": true,
+            "message": { "role": "user", "content": "Hidden meta summary" }
+        }),
+        json!({
+            "type": "user",
+            "uuid": MSG_4,
+            "parentUuid": MSG_3,
+            "sessionId": SID_A,
+            "isVisibleInTranscriptOnly": true,
+            "message": { "role": "user", "content": "Transcript only hidden" }
+        }),
+        json!({
+            "type": "user",
+            "uuid": MSG_5,
+            "parentUuid": MSG_4,
+            "sessionId": SID_A,
+            "cwd": norm,
+            "timestamp": "2026-03-15T10:00:02.000Z",
+            "message": { "role": "user", "content": "Follow-up prompt" }
+        }),
+    ];
+
+    // Local store
+    let local = SessionStore::new(tmp.path());
+    let proj = local.projects_dir().join(sanitize_path_str(&norm));
+    write_jsonl(&proj, SID_A, &rows);
+    let local_msgs = local
+        .get_session_messages(SID_A, SessionQuery::default().directory(&repo))
+        .unwrap();
+    assert_eq!(
+        local_msgs
+            .iter()
+            .filter_map(SessionMessage::text)
+            .collect::<Vec<_>>(),
+        ["Visible compact summary", "Follow-up prompt"]
+    );
+    let local_info = local.get_session_info(SID_A, Some(&repo)).unwrap().unwrap();
+    assert_eq!(local_info.first_prompt.as_deref(), Some("Follow-up prompt"));
+
+    // External store
+    let ext_store = Arc::new(InMemorySessionStore::new());
+    let key = SessionKey::new(&repo, SID_A).unwrap();
+    ext_store.append(&key, &rows).await.unwrap();
+    let mgr = ExternalSessionManager::new(ext_store);
+    let ext_msgs = mgr
+        .get_session_messages(SID_A, SessionQuery::default().directory(&repo))
+        .await
+        .unwrap();
+    assert_eq!(
+        ext_msgs
+            .iter()
+            .filter_map(SessionMessage::text)
+            .collect::<Vec<_>>(),
+        ["Visible compact summary", "Follow-up prompt"]
+    );
+    let ext_info = mgr
+        .get_session_info(SID_A, Some(&repo))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ext_info.first_prompt.as_deref(), Some("Follow-up prompt"));
+    let listed = mgr
+        .list_sessions(SessionQuery::default().directory(&repo))
+        .await
+        .unwrap();
+    assert_eq!(listed, vec![ext_info]);
+}
+
+#[test]
+fn local_sessions_support_include_worktrees_toggle_and_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let main_wt = tmp.path().join("repo-main");
+    let feat_wt = tmp.path().join("repo-feat");
+    let unrelated = tmp.path().join("unrelated");
+    fs::create_dir_all(&main_wt).unwrap();
+    fs::create_dir_all(&unrelated).unwrap();
+
+    let run_git = |cwd: &Path, args: &[&str]| -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    assert!(run_git(&main_wt, &["init"]));
+    assert!(run_git(
+        &main_wt,
+        &["config", "user.email", "test@example.invalid"]
+    ));
+    assert!(run_git(&main_wt, &["config", "user.name", "Test"]));
+    assert!(run_git(
+        &main_wt,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init"
+        ]
+    ));
+    assert!(run_git(
+        &main_wt,
+        &["worktree", "add", "-b", "feat", feat_wt.to_str().unwrap(),],
+    ));
+
+    let store = SessionStore::new(tmp.path().join("claude-config"));
+    let norm_main = normalize_directory(&main_wt).unwrap();
+    let norm_feat = normalize_directory(&feat_wt).unwrap();
+    let norm_other = normalize_directory(&unrelated).unwrap();
+
+    let proj_main = store.projects_dir().join(sanitize_path_str(&norm_main));
+    let proj_feat = store.projects_dir().join(sanitize_path_str(&norm_feat));
+    let proj_other = store.projects_dir().join(sanitize_path_str(&norm_other));
+
+    let mut e_main = user_entry(MSG_1, None, SID_A, "Main worktree prompt");
+    e_main["cwd"] = json!(norm_main);
+    let path_main = write_jsonl(&proj_main, SID_A, &[e_main]);
+    File::options()
+        .write(true)
+        .open(&path_main)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+
+    let mut e_feat = user_entry(MSG_2, None, SID_B, "Feature worktree prompt");
+    e_feat["cwd"] = json!(norm_feat);
+    write_jsonl(&proj_feat, SID_B, &[e_feat]);
+
+    let mut e_other = user_entry(MSG_3, None, SID_C, "Unrelated repo prompt");
+    e_other["cwd"] = json!(norm_other);
+    write_jsonl(&proj_other, SID_C, &[e_other]);
+
+    // Default include_worktrees = true finds both worktree sessions, excludes unrelated repo.
+    assert!(SessionQuery::default().include_worktrees);
+    let combined = store
+        .list_sessions(SessionQuery::default().directory(&feat_wt))
+        .unwrap();
+    assert_eq!(
+        combined
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![SID_B, SID_A]
+    );
+
+    // include_worktrees(false) scopes strictly to feat_wt.
+    let feat_only = store
+        .list_sessions(
+            SessionQuery::default()
+                .directory(&feat_wt)
+                .include_worktrees(false),
+        )
+        .unwrap();
+    assert_eq!(
+        feat_only
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![SID_B]
+    );
+
+    // Single-session lookups follow include_worktrees and prefer primary directory.
+    assert_eq!(
+        store
+            .get_session_messages(SID_A, SessionQuery::default().directory(&feat_wt))
+            .unwrap()[0]
+            .text(),
+        Some("Main worktree prompt")
+    );
+    assert!(matches!(
+        store.get_session_messages(
+            SID_A,
+            SessionQuery::default()
+                .directory(&feat_wt)
+                .include_worktrees(false)
+        ),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(
+        store
+            .get_session_info(SID_A, Some(&feat_wt))
+            .unwrap()
+            .is_some()
+    );
+
+    // Read expansion never authorizes mutation in another worktree.
+    assert!(
+        matches!(store.delete_session(SID_A, Some(&feat_wt)),Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(
+        store
+            .get_session_info(SID_A, Some(&feat_wt))
+            .unwrap()
+            .is_some()
+    );
+
+    // Same UUID in primary worktree takes precedence over sibling worktree copy.
+    let mut e_dup = user_entry(MSG_4, None, SID_A, "Primary worktree override");
+    e_dup["cwd"] = json!(norm_feat);
+    write_jsonl(&proj_feat, SID_A, &[e_dup]);
+    assert_eq!(
+        store
+            .get_session_messages(SID_A, SessionQuery::default().directory(&feat_wt))
+            .unwrap()[0]
+            .text(),
+        Some("Primary worktree override")
+    );
+
+    // Bare worktree stanzas are ignored by the porcelain parser.
+    let parsed = parse_worktree_porcelain(
+        "worktree /repo.git\nbare\n\nworktree /repo/wt1\nHEAD abc\r\n\r\nworktree /repo/wt2\n",
+    );
+    assert_eq!(parsed, vec!["/repo/wt1", "/repo/wt2"]);
+}
+
+#[test]
+fn local_nested_subagents_sidecar_metadata_and_security() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo");
+    write_jsonl(&proj, SID_A, &[user_entry(MSG_1, None, SID_A, "Main")]);
+
+    let subagents = proj.join(SID_A).join("subagents");
+    let nested = subagents.join("workflows").join("run-1");
+    fs::create_dir_all(&nested).unwrap();
+
+    write_jsonl(
+        &subagents,
+        "agent-parent_1",
+        &[json!({
+            "type": "user",
+            "uuid": MSG_1,
+            "parentUuid": null,
+            "sessionId": SID_A,
+            "isSidechain": true,
+            "message": { "role": "user", "content": "Parent agent task" }
+        })],
+    );
+    fs::write(
+        subagents.join("agent-parent_1.meta.json"),
+        serde_json::to_string(&json!({
+            "toolUseId": "toolu_root",
+            "agentType": "Explore"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    write_jsonl(
+        &nested,
+        "agent-child_2",
+        &[
+            json!({
+                "type": "user",
+                "uuid": MSG_1,
+                "parentUuid": null,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "user", "content": "Nested child task" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": MSG_2,
+                "parentUuid": MSG_1,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "assistant", "content": [{"type": "text", "text": "Nested done"}] }
+            }),
+        ],
+    );
+    fs::write(
+        nested.join("agent-child_2.meta.json"),
+        serde_json::to_string(&json!({
+            "toolUseId": "toolu_nested",
+            "parentAgentId": "parent_1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store.list_subagents(SID_A, None).unwrap(),
+        vec!["child_2", "parent_1"]
+    );
+
+    let parent_msgs = store
+        .get_subagent_messages(SID_A, "parent_1", SessionQuery::default())
+        .unwrap();
+    assert_eq!(parent_msgs.len(), 1);
+    assert_eq!(
+        parent_msgs[0].parent_tool_use_id.as_deref(),
+        Some("toolu_root")
+    );
+    assert_eq!(parent_msgs[0].parent_agent_id, None);
+
+    let child_msgs = store
+        .get_subagent_messages(SID_A, "child_2", SessionQuery::default())
+        .unwrap();
+    assert_eq!(child_msgs.len(), 2);
+    for msg in &child_msgs {
+        assert_eq!(msg.parent_tool_use_id.as_deref(), Some("toolu_nested"));
+        assert_eq!(msg.parent_agent_id.as_deref(), Some("parent_1"));
+    }
+
+    // Invalid parentAgentId in .meta.json fails closed.
+    fs::write(
+        nested.join("agent-child_2.meta.json"),
+        r#"{"toolUseId":"toolu_nested","parentAgentId":"../escape"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "child_2", SessionQuery::default()),
+        Err(Error::Protocol(_))
+    ));
+
+    // Corrupt JSON in .meta.json surfaces redacted Error::Json.
+    fs::write(nested.join("agent-child_2.meta.json"), "{bad json").unwrap();
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "child_2", SessionQuery::default()),
+        Err(Error::Json { .. })
+    ));
+    fs::remove_file(nested.join("agent-child_2.meta.json")).unwrap();
+
+    // Ambiguous duplicate agent ID across nested directories fails explicitly.
+    let nested_b = subagents.join("workflows").join("run-2");
+    fs::create_dir_all(&nested_b).unwrap();
+    write_jsonl(
+        &nested_b,
+        "agent-child_2",
+        &[json!({
+            "type": "user",
+            "uuid": MSG_3,
+            "parentUuid": null,
+            "sessionId": SID_A,
+            "isSidechain": true,
+            "message": { "role": "user", "content": "Duplicate child" }
+        })],
+    );
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "child_2", SessionQuery::default()),
+        Err(Error::InvalidOption(_))
+    ));
+    fs::remove_dir_all(&nested_b).unwrap();
+
+    // Symlinked .meta.json sidecar and symlinked nested subdir are rejected.
+    let outside_meta = tmp.path().join("outside.meta.json");
+    fs::write(&outside_meta, r#"{"toolUseId":"secret"}"#).unwrap();
+    let link_meta = nested.join("agent-child_2.meta.json");
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&outside_meta, &link_meta);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&outside_meta, &link_meta);
+    if let Err(err) = link_res {
+        if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("unexpected symlink error: {err}");
+    }
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "child_2", SessionQuery::default()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    fs::remove_file(&link_meta).unwrap();
+
+    let outside_dir = tmp.path().join("outside-nested");
+    write_jsonl(
+        &outside_dir,
+        "agent-escaped",
+        &[user_entry(MSG_1, None, SID_A, "escaped")],
+    );
+    let link_dir = subagents.join("linked-dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside_dir, &link_dir).unwrap();
+    assert!(
+        !store
+            .list_subagents(SID_A, None)
+            .unwrap()
+            .iter()
+            .any(|id| id == "escaped")
+    );
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "escaped", SessionQuery::default()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+}
+
+#[tokio::test]
+async fn external_nested_subagents_metadata_and_mirror_round_trip() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("nested-ext-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let norm = normalize_directory(&repo).unwrap();
+
+    // Subpath parser validates nested paths and rejects traversal/reserved/deep paths.
+    let nested_sub = "subagents/workflows/run-1/agent-child_1";
+    assert_eq!(subpath_to_agent_id(nested_sub).unwrap(), "child_1");
+    for bad in [
+        "",
+        "agent-a",
+        "other/agent-a",
+        "subagents//agent-a",
+        "subagents/../agent-a",
+        "subagents/workflows/../agent-a",
+        "subagents/.hidden/agent-a",
+        "subagents/CON/agent-a",
+        "subagents/C:/agent-a",
+        r"subagents\workflows\agent-a",
+        "subagents/workflows/agent-../escape",
+        &format!("subagents/{}agent-a", "d/".repeat(MAX_SUBAGENT_DEPTH + 1)),
+    ] {
+        assert!(
+            parse_subagent_subpath(bad).is_err(),
+            "expected err for {bad:?}"
+        );
+    }
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let mgr = ExternalSessionManager::new(store.clone());
+    let main_key = SessionKey::new(&repo, SID_A).unwrap();
+    let child_key = SessionKey {
+        subpath: Some(nested_sub.into()),
+        ..main_key.clone()
+    };
+    assert_eq!(child_key.agent_id().unwrap(), Some("child_1"));
+
+    let mut main_entry = user_entry(MSG_1, None, SID_A, "Main prompt");
+    main_entry["cwd"] = json!(norm);
+    mgr.append_batch(&[
+        SessionAppendBatch::new(main_key.clone(), vec![main_entry]),
+        SessionAppendBatch::new(
+            child_key.clone(),
+            vec![
+                json!({
+                    "type": "agent_metadata",
+                    "toolUseId": "toolu_old",
+                    "parentAgentId": "old_parent"
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": MSG_1,
+                    "parentUuid": null,
+                    "sessionId": SID_A,
+                    "isSidechain": true,
+                    "message": { "role": "user", "content": "Child prompt" }
+                }),
+                json!({
+                    "type": "agent_metadata",
+                    "toolUseId": "toolu_latest",
+                    "parentAgentId": "parent_1",
+                    "agentType": "Explore"
+                }),
+            ],
+        ),
+    ])
+    .await
+    .unwrap();
+
+    assert_eq!(
+        mgr.list_subagents(SID_A, Some(&repo)).await.unwrap(),
+        vec!["child_1"]
+    );
+    let msgs = mgr
+        .get_subagent_messages(SID_A, "child_1", SessionQuery::default().directory(&repo))
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].text(), Some("Child prompt"));
+    assert_eq!(msgs[0].parent_tool_use_id.as_deref(), Some("toolu_latest"));
+    assert_eq!(msgs[0].parent_agent_id.as_deref(), Some("parent_1"));
+
+    // Mirror prepare restores nested subagent JSONL + .meta.json sidecar cleanly.
+    let mut opts = crate::ClaudeOptions::builder()
+        .cwd(&repo)
+        .resume(SID_A)
+        .session_store(store.clone())
+        .build();
+    let mirror = SessionMirror::prepare(&mut opts).await.unwrap().unwrap();
+    let restore_root = opts.restore_dir.as_ref().unwrap().path().to_path_buf();
+    let restored_store = SessionStore::new(&restore_root);
+    assert_eq!(
+        restored_store.list_subagents(SID_A, Some(&repo)).unwrap(),
+        vec!["child_1"]
+    );
+    let restored_msgs = restored_store
+        .get_subagent_messages(SID_A, "child_1", SessionQuery::default().directory(&repo))
+        .unwrap();
+    assert_eq!(restored_msgs.len(), 1);
+    assert_eq!(
+        restored_msgs[0].parent_tool_use_id.as_deref(),
+        Some("toolu_latest")
+    );
+    assert_eq!(
+        restored_msgs[0].parent_agent_id.as_deref(),
+        Some("parent_1")
+    );
+
+    // Mirror parse_key accepts nested subagent paths and rejects traversal / outside paths.
+    let restored_nested = restore_root
+        .join("projects")
+        .join(&main_key.project_key)
+        .join(SID_A)
+        .join("subagents")
+        .join("workflows")
+        .join("run-2")
+        .join("agent-child_2.jsonl");
+    let mut mirror = mirror;
+    mirror
+        .enqueue(json!({
+            "filePath": restored_nested,
+            "entries": [{
+                "type": "user",
+                "uuid": MSG_2,
+                "parentUuid": null,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "user", "content": "Mirrored nested" }
+            }]
+        }))
+        .await
+        .unwrap();
+    mirror.flush().await.unwrap();
+    assert_eq!(
+        mgr.list_subagents(SID_A, Some(&repo)).await.unwrap(),
+        vec!["child_1", "child_2"]
+    );
+
+    let traversal_path = restore_root
+        .join("projects")
+        .join(&main_key.project_key)
+        .join(SID_A)
+        .join("subagents")
+        .join("..")
+        .join("agent-evil.jsonl");
+    assert!(matches!(
+        mirror
+            .enqueue(json!({
+                "filePath": traversal_path,
+                "entries": [{"uuid": MSG_3}]
+            }))
+            .await,
+        Err(Error::Protocol(_))
+    ));
+
+    // Unsafe parentAgentId in external agent_metadata fails closed.
+    let bad_meta_key = SessionKey {
+        subpath: Some("subagents/workflows/run-3/agent-badmeta".into()),
+        ..main_key.clone()
+    };
+    store
+        .append(
+            &bad_meta_key,
+            &[json!({
+                "type": "agent_metadata",
+                "parentAgentId": "../evil"
+            })],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        mgr.get_subagent_messages(SID_A, "badmeta", SessionQuery::default().directory(&repo))
+            .await,
+        Err(Error::Protocol(_))
+    ));
+    store.delete(&bad_meta_key).await.unwrap();
+
+    // Ambiguous duplicate agent ID across nested subkeys fails explicitly.
+    let dup_key = SessionKey {
+        subpath: Some("subagents/workflows/run-9/agent-child_1".into()),
+        ..main_key.clone()
+    };
+    store
+        .append(
+            &dup_key,
+            &[json!({
+                "type": "user",
+                "uuid": MSG_4,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "user", "content": "Dup" }
+            })],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        mgr.get_subagent_messages(SID_A, "child_1", SessionQuery::default().directory(&repo))
+            .await,
+        Err(Error::InvalidOption(_))
+    ));
+
+    // delete_session_with_subagents cleans up nested subkeys before main session.
+    mgr.delete_session_with_subagents(SID_A, Some(&repo))
+        .await
+        .unwrap();
+    assert!(store.load(&main_key).await.unwrap().is_none());
+    assert!(store.list_subkeys(&main_key).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn external_list_sessions_uses_summaries_gap_fill_and_lazy_fallback() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("summary-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let norm = normalize_directory(&repo).unwrap();
+
+    let sids = [
+        "11111111-1111-4111-8111-111111111101",
+        "11111111-1111-4111-8111-111111111102",
+        "11111111-1111-4111-8111-111111111103",
+        "11111111-1111-4111-8111-111111111104",
+        "11111111-1111-4111-8111-111111111105",
+    ];
+
+    // fold_session_summary validates keys, latches first_prompt, updates last-wins fields.
+    let k0 = SessionKey::new(&repo, sids[0]).unwrap();
+    let sub_k = k0.with_subagent("worker").unwrap();
+    assert!(matches!(
+        fold_session_summary(None, &sub_k, &[]),
+        Err(Error::InvalidOption(_))
+    ));
+    let mut folded = fold_session_summary(
+        None,
+        &k0,
+        &[
+            json!({
+                "type": "user",
+                "uuid": MSG_1,
+                "sessionId": sids[0],
+                "cwd": norm,
+                "timestamp": "2026-03-15T10:00:00.000Z",
+                "isCompactSummary": true,
+                "message": { "role": "user", "content": "Compact summary skipped" }
+            }),
+            json!({
+                "type": "user",
+                "uuid": MSG_2,
+                "sessionId": sids[0],
+                "cwd": norm,
+                "timestamp": "2026-03-15T10:00:01.000Z",
+                "gitBranch": "main",
+                "message": { "role": "user", "content": "Real prompt" }
+            }),
+            json!({ "type": "tag", "tag": "v1", "sessionId": sids[0] }),
+        ],
+    )
+    .unwrap();
+    assert_eq!(folded.mtime, 0);
+    folded.mtime = 1_700_000_000_000;
+    let folded2 = fold_session_summary(
+        Some(&folded),
+        &k0,
+        &[
+            json!({ "type": "custom-title", "customTitle": "Renamed", "sessionId": sids[0] }),
+            json!({ "type": "tag", "tag": "", "sessionId": sids[0] }),
+        ],
+    )
+    .unwrap();
+    assert_eq!(folded2.mtime, 1_700_000_000_000);
+    let meta = transcript::metadata_from_summary_data(&folded2.data, sids[0], folded2.mtime)
+        .unwrap()
+        .info
+        .unwrap();
+    assert_eq!(meta.first_prompt.as_deref(), Some("Real prompt"));
+    assert_eq!(meta.custom_title.as_deref(), Some("Renamed"));
+    assert_eq!(meta.tag, None);
+    assert!(meta.file_size > 0);
+
+    // Load-counting wrapper to verify summary fast-path, stale gap-fill, and fallback laziness.
+    struct CountingStore {
+        inner: InMemorySessionStore,
+        loads: AtomicUsize,
+        expose_summaries: bool,
+        stale_id: Option<String>,
+        drop_summary_id: Option<String>,
+    }
+    impl ExternalSessionStore for CountingStore {
+        fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()> {
+            self.inner.append(key, entries)
+        }
+        fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.inner.load(key)
+        }
+        fn list_sessions<'a>(&'a self, project: &'a str) -> StoreFuture<'a, Vec<StoredSession>> {
+            self.inner.list_sessions(project)
+        }
+        fn list_session_summaries<'a>(
+            &'a self,
+            project: &'a str,
+        ) -> StoreFuture<'a, Option<Vec<SessionSummaryEntry>>> {
+            if !self.expose_summaries {
+                return Box::pin(async { Ok(None) });
+            }
+            let stale_id = self.stale_id.clone();
+            let drop_id = self.drop_summary_id.clone();
+            Box::pin(async move {
+                let Some(mut summaries) = self.inner.list_session_summaries(project).await? else {
+                    return Ok(None);
+                };
+                if let Some(drop_id) = drop_id {
+                    summaries.retain(|s| s.session_id != drop_id);
+                }
+                if let Some(stale_id) = stale_id {
+                    for s in &mut summaries {
+                        if s.session_id == stale_id {
+                            s.mtime = s.mtime.saturating_sub(1);
+                        }
+                    }
+                }
+                Ok(Some(summaries))
+            })
+        }
+        fn list_projects<'a>(&'a self) -> StoreFuture<'a, Vec<String>> {
+            self.inner.list_projects()
+        }
+        fn stat<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<u64>> {
+            self.inner.stat(key)
+        }
+    }
+
+    async fn populate(store: &dyn ExternalSessionStore, repo: &Path, norm: &str, sids: &[&str]) {
+        for (idx, sid) in sids.iter().enumerate() {
+            let key = SessionKey::new(repo, sid).unwrap();
+            let mut row = user_entry(MSG_1, None, sid, &format!("Prompt {idx}"));
+            row["cwd"] = json!(norm);
+            store.append(&key, &[row]).await.unwrap();
+        }
+    }
+
+    // 1. Fresh summaries: 0 load() calls even with pagination.
+    let fast_store = Arc::new(CountingStore {
+        inner: InMemorySessionStore::new(),
+        loads: AtomicUsize::new(0),
+        expose_summaries: true,
+        stale_id: None,
+        drop_summary_id: None,
+    });
+    populate(fast_store.as_ref(), &repo, &norm, &sids).await;
+    let fast_mgr = ExternalSessionManager::new(fast_store.clone());
+    let page = fast_mgr
+        .list_sessions(SessionQuery::default().directory(&repo).offset(1).limit(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![sids[3], sids[2]]
+    );
+    assert_eq!(fast_store.loads.load(Ordering::SeqCst), 0);
+
+    // 2. Stale/missing sidecars: only loads entries needed for the requested page.
+    let gap_store = Arc::new(CountingStore {
+        inner: InMemorySessionStore::new(),
+        loads: AtomicUsize::new(0),
+        expose_summaries: true,
+        stale_id: Some(sids[4].to_owned()),
+        drop_summary_id: Some(sids[0].to_owned()),
+    });
+    populate(gap_store.as_ref(), &repo, &norm, &sids).await;
+    let gap_mgr = ExternalSessionManager::new(gap_store.clone());
+    let top_two = gap_mgr
+        .list_sessions(SessionQuery::default().directory(&repo).limit(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        top_two
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![sids[4], sids[3]]
+    );
+    // Only sids[4] (stale, in page) was loaded; sids[0] (missing, outside page) was NOT loaded.
+    assert_eq!(gap_store.loads.load(Ordering::SeqCst), 1);
+
+    // 3. Summary-only store (inherits default list_sessions): works with 0 load() calls.
+    struct SummaryOnlyStore {
+        inner: InMemorySessionStore,
+        loads: AtomicUsize,
+    }
+    impl ExternalSessionStore for SummaryOnlyStore {
+        fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()> {
+            self.inner.append(key, entries)
+        }
+        fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.inner.load(key)
+        }
+        fn list_session_summaries<'a>(
+            &'a self,
+            project: &'a str,
+        ) -> StoreFuture<'a, Option<Vec<SessionSummaryEntry>>> {
+            self.inner.list_session_summaries(project)
+        }
+    }
+    let summary_only = Arc::new(SummaryOnlyStore {
+        inner: InMemorySessionStore::new(),
+        loads: AtomicUsize::new(0),
+    });
+    populate(summary_only.as_ref(), &repo, &norm, &sids).await;
+    let summary_only_mgr = ExternalSessionManager::new(summary_only.clone());
+    let top_one = summary_only_mgr
+        .list_sessions(SessionQuery::default().directory(&repo).limit(1))
+        .await
+        .unwrap();
+    assert_eq!(top_one.len(), 1);
+    assert_eq!(top_one[0].session_id, sids[4]);
+    assert_eq!(summary_only.loads.load(Ordering::SeqCst), 0);
+
+    // 4. Legacy fallback store (no summaries): lazily loads only 2 transcripts for limit(2), not all 5.
+    let fallback = Arc::new(CountingStore {
+        inner: InMemorySessionStore::new(),
+        loads: AtomicUsize::new(0),
+        expose_summaries: false,
+        stale_id: None,
+        drop_summary_id: None,
+    });
+    populate(fallback.as_ref(), &repo, &norm, &sids).await;
+    let fallback_mgr = ExternalSessionManager::new(fallback.clone());
+    let top_two = fallback_mgr
+        .list_sessions(SessionQuery::default().directory(&repo).limit(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        top_two
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![sids[4], sids[3]]
+    );
+    assert_eq!(fallback.loads.load(Ordering::SeqCst), 2);
 }

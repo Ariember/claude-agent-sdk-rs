@@ -3,9 +3,15 @@ mod launch;
 pub(crate) use launch::Wait;
 mod sandbox;
 
-pub use extensions::SettingSource;
+pub use extensions::{SettingSource, SettingsDelivery};
 pub(crate) use extensions::{validate_agent_name, validate_skill};
-pub use sandbox::{SandboxFilesystemConfig, SandboxNetworkConfig, SandboxRipgrep, SandboxSettings};
+pub use sandbox::{
+    SandboxAwsPair, SandboxCredentialDecode, SandboxCredentialEnvVarEntry,
+    SandboxCredentialFileEntry, SandboxCredentialMode, SandboxCredentialsConfig,
+    SandboxCredentialsPreset, SandboxExtractNoMatch, SandboxFilesystemConfig,
+    SandboxIgnoreViolations, SandboxNetworkConfig, SandboxRipgrep, SandboxRipgrepConfig,
+    SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy, SandboxTlsTerminateConfig,
+};
 
 use std::{
     collections::BTreeMap,
@@ -20,8 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Error, ExternalSessionStore, HookEvent, HookInput, HookOutput, HookRequest, McpServer,
-    PermissionDecision, Result, ToolPermissionRequest,
+    ElicitationRequest, ElicitationResult, Error, ExternalSessionStore, HookEvent, HookInput,
+    HookOutput, HookRequest, McpServer, McpServerToolPolicy, PermissionDecision, Result,
+    SessionMirrorError, SessionMirrorFlushMode, SessionMirrorMode, SessionMirrorOptions,
+    ToolPermissionRequest,
 };
 
 /// CLI permission policy. The CLI evaluates its own rules before asking the SDK.
@@ -100,8 +108,18 @@ pub(crate) type Callback<T, U> = Arc<dyn Fn(T) -> BoxFuture<'static, U> + Send +
 pub(crate) type McpCallback = Callback<Value, Result<Option<Value>>>;
 pub(crate) type StderrCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// How the CLI should handle a callback error, panic or timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookFailure {
+    Continue,
+    /// Require CLI support for blocking on failure before accepting a session.
+    Block,
+}
+
 #[derive(Clone)]
 pub(crate) struct Hook {
+    pub on_failure: Option<HookFailure>,
     pub event: HookEvent,
     pub matcher: Option<String>,
     pub timeout: Option<Duration>,
@@ -112,14 +130,26 @@ pub(crate) struct Hook {
 pub(crate) struct Handlers {
     pub timeout: Option<Duration>,
     pub permission: Option<Callback<ToolPermissionRequest, PermissionDecision>>,
+    pub elicitation: Option<Callback<ElicitationRequest, ElicitationResult>>,
     pub hooks: Vec<Hook>,
     pub servers: BTreeMap<String, McpCallback>,
+    pub server_tools: BTreeMap<String, Vec<McpServerToolPolicy>>,
+}
+
+impl Handlers {
+    pub(crate) fn needs_bidirectional_input(&self) -> bool {
+        self.permission.is_some()
+            || self.elicitation.is_some()
+            || !self.hooks.is_empty()
+            || !self.servers.is_empty()
+    }
 }
 
 /// Launch configuration, including credentials supplied via the child environment.
 /// Intentionally does not implement Debug.
 #[derive(Clone)]
 pub struct ClaudeOptions {
+    pub(crate) await_claim: bool,
     pub(crate) custom_transport: Option<crate::CustomTransport>,
     pub(crate) max_message_bytes: Option<usize>,
     pub(crate) wait: launch::Wait,
@@ -132,6 +162,8 @@ pub struct ClaudeOptions {
     pub(crate) env: BTreeMap<OsString, Option<OsString>>,
     model: Option<String>,
     permission_mode: Option<PermissionMode>,
+    permission_prompt_tool_name: Option<String>,
+    pub(crate) ask_when_auto_mode_cannot_check: bool,
     effort: Option<Effort>,
     thinking: Option<ThinkingConfig>,
     thinking_display: Option<ThinkingDisplay>,
@@ -145,6 +177,7 @@ pub struct ClaudeOptions {
     disallowed_tools: Vec<String>,
     pub(crate) resume: Option<String>,
     pub(crate) session_store: Option<Arc<dyn ExternalSessionStore>>,
+    pub(crate) session_mirror: SessionMirrorOptions,
     pub(crate) restore_dir: Option<Arc<tempfile::TempDir>>,
     session_id: Option<String>,
     pub(crate) continue_conversation: bool,
@@ -169,6 +202,7 @@ pub struct ClaudeOptions {
 impl Default for ClaudeOptions {
     fn default() -> Self {
         Self {
+            await_claim: false,
             custom_transport: None,
             max_message_bytes: None,
             wait: launch::Wait::FirstResult,
@@ -181,10 +215,12 @@ impl Default for ClaudeOptions {
             env: BTreeMap::new(),
             model: None,
             permission_mode: None,
+            permission_prompt_tool_name: None,
+            ask_when_auto_mode_cannot_check: false,
             effort: None,
             thinking: None,
             thinking_display: None,
-            system_prompt: None,
+            system_prompt: Some(String::new()),
             append_system_prompt: None,
             max_turns: None,
             max_budget_usd: None,
@@ -194,6 +230,7 @@ impl Default for ClaudeOptions {
             disallowed_tools: Vec::new(),
             resume: None,
             session_store: None,
+            session_mirror: SessionMirrorOptions::default(),
             restore_dir: None,
             session_id: None,
             continue_conversation: false,
@@ -250,8 +287,25 @@ impl ClaudeOptions {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        self.extensions.validate()?;
+        self.extensions.validate(self)?;
+        if self.await_claim
+            && (self.resume.is_some()
+                || self.continue_conversation
+                || self.fork_session
+                || self.session_store.is_some()
+                || self.session_id.is_some())
+        {
+            return Err(Error::InvalidOption(
+                "a spare process requires a fresh session without external storage",
+            ));
+        }
+        if self.extensions.exclude_dynamic_sections == Some(true) && self.system_prompt.is_some() {
+            return Err(Error::InvalidOption(
+                "exclude_dynamic_sections requires claude_code_preset",
+            ));
+        }
         self.validate_launch()?;
+        self.session_mirror.validate()?;
         if self.session_store.is_some() {
             if self.no_session_persistence
                 || self.file_checkpointing
@@ -321,6 +375,19 @@ impl ClaudeOptions {
         if self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("model cannot be empty"));
         }
+        if let Some(tool) = &self.permission_prompt_tool_name {
+            if tool.trim().is_empty()
+                || tool.chars().any(char::is_control)
+                || tool.chars().any(char::is_whitespace)
+            {
+                return Err(Error::InvalidOption("invalid permission_prompt_tool_name"));
+            }
+            if self.handlers.permission.is_some() {
+                return Err(Error::InvalidOption(
+                    "can_use_tool cannot be combined with permission_prompt_tool_name",
+                ));
+            }
+        }
         if self.resume.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("resume requires a session ID or name"));
         }
@@ -352,6 +419,16 @@ impl ClaudeOptions {
         }
         if self.handlers.servers.keys().any(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("MCP server names cannot be empty"));
+        }
+        for (server, policies) in &self.handlers.server_tools {
+            if !self.handlers.servers.contains_key(server) {
+                return Err(Error::InvalidOption(
+                    "MCP tool policies reference an unregistered SDK server",
+                ));
+            }
+            for policy in policies {
+                policy.validate(true)?;
+            }
         }
         if self
             .handlers
@@ -385,6 +462,8 @@ impl ClaudeOptions {
         .to_vec();
         if self.handlers.permission.is_some() {
             args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+        } else if let Some(tool) = &self.permission_prompt_tool_name {
+            args.push(format!("--permission-prompt-tool={tool}"));
         }
         for (flag, enabled) in [
             ("--include-partial-messages", self.partial_messages),
@@ -392,6 +471,7 @@ impl ClaudeOptions {
             ("--no-session-persistence", self.no_session_persistence),
             ("--session-mirror", self.session_store.is_some()),
             ("--bare", self.bare),
+            ("--await-claim", self.await_claim),
             ("--strict-mcp-config", self.strict_mcp_config),
             ("--continue", self.continue_conversation),
             ("--fork-session", self.fork_session),
@@ -451,7 +531,7 @@ impl ClaudeOptions {
         if let Some(tools) = &self.tools {
             args.push(format!("--tools={}", tools.join(",")));
         }
-        self.extensions.args(&mut args, &self.allowed_tools);
+        self.extensions.args(&mut args, self);
         if !self.disallowed_tools.is_empty() {
             args.push(format!(
                 "--disallowedTools={}",
@@ -509,6 +589,23 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Route CLI permission prompts through a named MCP tool instead of `can_use_tool`.
+    ///
+    /// Mutually exclusive with `can_use_tool`.
+    pub fn permission_prompt_tool_name(mut self, tool_name: impl Into<String>) -> Self {
+        self.0.permission_prompt_tool_name = Some(tool_name.into());
+        self
+    }
+
+    /// Ask `can_use_tool` with `auto_mode_unchecked = true` when auto mode's
+    /// safety check is unavailable instead of refusing the call.
+    ///
+    /// Only enable when a human answers `can_use_tool`. Has no effect without `can_use_tool`.
+    pub fn ask_when_auto_mode_cannot_check(mut self, enabled: bool) -> Self {
+        self.0.ask_when_auto_mode_cannot_check = enabled;
+        self
+    }
+
     /// Reasoning effort. Availability depends on the selected model.
     pub fn effort(mut self, effort: Effort) -> Self {
         self.0.effort = Some(effort);
@@ -527,6 +624,13 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Use the CLI's full Claude Code preset instead of the minimal SDK default.
+    pub fn claude_code_preset(mut self) -> Self {
+        self.0.system_prompt = None;
+        self
+    }
+
+    /// Replace the system prompt. The SDK default is an empty custom prompt.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.0.system_prompt = Some(prompt.into());
         self
@@ -585,6 +689,51 @@ impl ClaudeOptionsBuilder {
     /// store as its source of truth and never overwrites a local transcript.
     pub fn session_store(mut self, store: Arc<dyn ExternalSessionStore>) -> Self {
         self.0.session_store = Some(store);
+        self
+    }
+
+    /// Replace the session mirroring policy, timeouts, flush mode, retry schedule,
+    /// and failure callback. Ignored when `session_store` is not configured.
+    pub fn session_mirror_options(mut self, options: SessionMirrorOptions) -> Self {
+        self.0.session_mirror = options;
+        self
+    }
+
+    /// Set whether mirror write failures abort the session (`Strict`, default)
+    /// or emit redacted error events and continue (`BestEffort`).
+    pub fn session_mirror_mode(mut self, mode: SessionMirrorMode) -> Self {
+        self.0.session_mirror.mode = mode;
+        self
+    }
+
+    /// Set whether mirror frames start flushing immediately (`Eager`, default)
+    /// or buffer until a result barrier, EOF, or pending size threshold (`Batched`).
+    pub fn session_mirror_flush_mode(mut self, mode: SessionMirrorFlushMode) -> Self {
+        self.0.session_mirror.flush_mode = mode;
+        self
+    }
+
+    /// Bound each external store read (`list_sessions`, `load`, `list_subkeys`)
+    /// during resume materialization independently of `request_timeout`.
+    pub fn session_store_load_timeout(mut self, timeout: Duration) -> Self {
+        self.0.session_mirror.load_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound each mirror write attempt (`append`, `append_batch`) independently
+    /// of `request_timeout` and `session_store_load_timeout`.
+    pub fn session_store_write_timeout(mut self, timeout: Duration) -> Self {
+        self.0.session_mirror.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Register a callback invoked with redacted failure metadata whenever a
+    /// live mirror write fails. Useful with [`SessionMirrorMode::BestEffort`].
+    pub fn on_session_mirror_error(
+        mut self,
+        callback: impl Fn(SessionMirrorError) + Send + Sync + 'static,
+    ) -> Self {
+        self.0.session_mirror.on_error = Some(Arc::new(callback));
         self
     }
 
@@ -702,6 +851,18 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Handle MCP elicitation requests that were not answered by an `Elicitation` hook.
+    ///
+    /// When omitted, unhandled elicitation requests are declined automatically.
+    pub fn on_elicitation<F, Fut>(mut self, callback: F) -> Self
+    where
+        F: Fn(ElicitationRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ElicitationResult> + Send + 'static,
+    {
+        self.0.handlers.elicitation = Some(Arc::new(move |r| Box::pin(callback(r))));
+        self
+    }
+
     /// Register a hook for the event and an optional CLI matcher. Repeat for multiple hooks.
     pub fn hook<F, Fut>(self, event: HookEvent, matcher: Option<&str>, callback: F) -> Self
     where
@@ -749,6 +910,33 @@ impl ClaudeOptionsBuilder {
         })
     }
 
+    /// A fallible matcher. Callback errors are reported without forwarding
+    /// application error details to the subprocess. None inherits callback_timeout.
+    pub fn hook_with_policy<F, Fut>(
+        mut self,
+        event: HookEvent,
+        matcher: Option<&str>,
+        timeout: Option<Duration>,
+        on_failure: HookFailure,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(HookRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<HookOutput>> + Send + 'static,
+    {
+        self.0.handlers.hooks.push(Hook {
+            event,
+            matcher: matcher.map(str::to_owned),
+            timeout,
+            on_failure: Some(on_failure),
+            callback: Arc::new(move |r| {
+                let output = callback(r);
+                Box::pin(async move { output.await.map_err(|_| "SDK hook failed") })
+            }),
+        });
+        self
+    }
+
     fn register_hook<F, Fut>(
         mut self,
         event: HookEvent,
@@ -764,6 +952,7 @@ impl ClaudeOptionsBuilder {
             event,
             matcher: matcher.map(str::to_owned),
             timeout,
+            on_failure: None,
             callback: Arc::new(move |r| {
                 let output = callback(r);
                 Box::pin(async move { Ok(output?.await) })
@@ -774,10 +963,17 @@ impl ClaudeOptionsBuilder {
 
     /// Register a server of named tools, replacing any server with this name.
     pub fn sdk_mcp_server(mut self, server: McpServer) -> Self {
+        let name = server.name().to_owned();
+        let policies = server.tool_policies().to_vec();
         self.0
             .handlers
             .servers
-            .insert(server.name().to_owned(), server.into_callback());
+            .insert(name.clone(), server.into_callback());
+        if policies.is_empty() {
+            self.0.handlers.server_tools.remove(&name);
+        } else {
+            self.0.handlers.server_tools.insert(name, policies);
+        }
         self
     }
 
@@ -788,10 +984,29 @@ impl ClaudeOptionsBuilder {
         F: Fn(Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<Value>>> + Send + 'static,
     {
+        let name = name.into();
+        self.0.handlers.server_tools.remove(&name);
         self.0
             .handlers
             .servers
-            .insert(name.into(), Arc::new(move |r| Box::pin(callback(r))));
+            .insert(name, Arc::new(move |r| Box::pin(callback(r))));
+        self
+    }
+
+    /// Declare per-tool permission policies (`always_ask` or `always_deny`) for a
+    /// registered in-process SDK MCP server (including raw `mcp_server` handlers).
+    pub fn sdk_mcp_server_tool_policies(
+        mut self,
+        server_name: impl Into<String>,
+        policies: impl IntoIterator<Item = McpServerToolPolicy>,
+    ) -> Self {
+        let name = server_name.into();
+        let policies: Vec<_> = policies.into_iter().collect();
+        if policies.is_empty() {
+            self.0.handlers.server_tools.remove(&name);
+        } else {
+            self.0.handlers.server_tools.insert(name, policies);
+        }
         self
     }
 

@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -10,7 +11,8 @@ use std::{
 use claude_agent_sdk::{
     ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, Error, ExternalSessionManager,
     ExternalSessionStore, ForkSessionOptions, InMemorySessionStore, Message, SessionAppendBatch,
-    SessionKey, SessionMessage, SessionMessageKind, SessionQuery, StoreFuture, query,
+    SessionKey, SessionMessage, SessionMessageKind, SessionMirrorError, SessionMirrorFlushMode,
+    SessionMirrorMode, SessionMirrorOptions, SessionQuery, StoreFuture, StoredSession, query,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -753,4 +755,383 @@ async fn external_session_manager_redacts_errors_enforces_timeout_and_rejects_am
         .unwrap_err();
     assert!(matches!(err, Error::SessionStore { operation: "load" }));
     assert!(!format!("{err:?} {err}").contains("private"));
+}
+
+struct ContinueFixtureStore {
+    inner: InMemorySessionStore,
+    extra_sessions: Vec<StoredSession>,
+    overrides: HashMap<String, claude_agent_sdk::Result<Option<Vec<Value>>>>,
+    stall_load: bool,
+}
+
+impl ExternalSessionStore for ContinueFixtureStore {
+    fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()> {
+        self.inner.append(key, entries)
+    }
+
+    fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+        Box::pin(async move {
+            if self.stall_load {
+                std::future::pending::<()>().await;
+            }
+            if key.subpath.is_none()
+                && let Some(result) = self.overrides.get(&key.session_id)
+            {
+                return result.clone();
+            }
+            self.inner.load(key).await
+        })
+    }
+
+    fn list_sessions<'a>(&'a self, project: &'a str) -> StoreFuture<'a, Vec<StoredSession>> {
+        Box::pin(async move {
+            let mut sessions = self.inner.list_sessions(project).await?;
+            sessions.extend(self.extra_sessions.clone());
+            Ok(sessions)
+        })
+    }
+
+    fn list_subkeys<'a>(&'a self, main: &'a SessionKey) -> StoreFuture<'a, Vec<String>> {
+        self.inner.list_subkeys(main)
+    }
+}
+
+#[tokio::test]
+async fn continue_conversation_skips_unresumable_candidates_and_preserves_backend_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let valid_store = InMemorySessionStore::new();
+    let key = SessionKey::new(root, ID).unwrap();
+    valid_store
+        .append(
+            &key,
+            &[
+                json!({"uuid": "a", "message": {"content": "private"}}),
+                json!({"type": "tag", "tag": "v1"}),
+                json!({"type": "tag", "tag": "v2"}),
+            ],
+        )
+        .await
+        .unwrap();
+    valid_store
+        .append(
+            &key.with_subagent("demo").unwrap(),
+            &[json!({"uuid": "nested"})],
+        )
+        .await
+        .unwrap();
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let sidechain_id = "44444444-4444-4444-8444-444444444444";
+    let wrong_cwd_id = "55555555-5555-4555-8555-555555555555";
+    let store = Arc::new(ContinueFixtureStore {
+        inner: valid_store,
+        extra_sessions: vec![
+            StoredSession {
+                session_id: "../not-a-uuid".into(),
+                mtime: u64::MAX,
+            },
+            StoredSession {
+                session_id: ID_2.into(),
+                mtime: u64::MAX - 1,
+            },
+            StoredSession {
+                session_id: ID_3.into(),
+                mtime: u64::MAX - 2,
+            },
+            StoredSession {
+                session_id: sidechain_id.into(),
+                mtime: u64::MAX - 3,
+            },
+            StoredSession {
+                session_id: wrong_cwd_id.into(),
+                mtime: u64::MAX - 4,
+            },
+        ],
+        overrides: HashMap::from([
+            (ID_2.into(), Ok(None)),
+            (ID_3.into(), Ok(Some(Vec::new()))),
+            (
+                sidechain_id.into(),
+                Ok(Some(vec![json!({
+                    "type": "user",
+                    "uuid": MSG_1,
+                    "isSidechain": true,
+                    "message": { "role": "user", "content": "sidechain" }
+                })])),
+            ),
+            (
+                wrong_cwd_id.into(),
+                Ok(Some(vec![user_entry(
+                    MSG_1,
+                    None,
+                    wrong_cwd_id,
+                    other_dir.path(),
+                    "other project",
+                )])),
+            ),
+        ]),
+        stall_load: false,
+    });
+
+    // Must skip invalid ID, missing, empty, sidechain-only, and cwd-mismatched sessions
+    // and materialize the valid older session `ID`.
+    let client = ClaudeClient::connect(
+        fixture(root, "restore", store)
+            .continue_conversation(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.close().await.unwrap();
+    assert!(root.join("marker").exists());
+
+    // When all candidates are unresumable, continue_conversation starts fresh.
+    let all_unresumable = Arc::new(ContinueFixtureStore {
+        inner: InMemorySessionStore::new(),
+        extra_sessions: vec![StoredSession {
+            session_id: sidechain_id.into(),
+            mtime: 999,
+        }],
+        overrides: HashMap::from([(
+            sidechain_id.into(),
+            Ok(Some(vec![json!({"type": "user", "isSidechain": true})])),
+        )]),
+        stall_load: false,
+    });
+    let mut stream = query(
+        "fresh",
+        fixture(root, "mirror", all_unresumable.clone())
+            .continue_conversation(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let result = stream.next().await.unwrap().unwrap();
+    assert!(matches!(result, Message::Result(ref m) if m.session_id == ID));
+    assert!(stream.next().await.is_none());
+
+    // A real backend error on the newest candidate must fail instead of falling back.
+    let backend_err_store = Arc::new(ContinueFixtureStore {
+        inner: InMemorySessionStore::new(),
+        extra_sessions: vec![
+            StoredSession {
+                session_id: ID_2.into(),
+                mtime: u64::MAX,
+            },
+            StoredSession {
+                session_id: ID.into(),
+                mtime: 1,
+            },
+        ],
+        overrides: HashMap::from([
+            (
+                ID_2.into(),
+                Err(Error::InvalidOption("private backend secret")),
+            ),
+            (
+                ID.into(),
+                Ok(Some(vec![
+                    json!({"uuid": "a", "message": {"content": "ok"}}),
+                ])),
+            ),
+        ]),
+        stall_load: false,
+    });
+    let err = ClaudeClient::connect(
+        fixture(root, "restore", backend_err_store)
+            .continue_conversation(true)
+            .build(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, Error::SessionStore { operation: "load" }));
+    assert!(!format!("{err:?} {err}").contains("private"));
+
+    // Independent load_timeout bounds resume materialization even with a long request_timeout.
+    let stalling_load_store = Arc::new(ContinueFixtureStore {
+        inner: InMemorySessionStore::new(),
+        extra_sessions: vec![],
+        overrides: HashMap::new(),
+        stall_load: true,
+    });
+    let err = ClaudeClient::connect(
+        fixture(root, "restore", stalling_load_store)
+            .resume(ID)
+            .request_timeout(Duration::from_secs(30))
+            .session_store_load_timeout(Duration::from_millis(60))
+            .build(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(
+        err,
+        Error::Timeout {
+            operation: "load",
+            ..
+        }
+    ));
+}
+
+struct CountingFailingStore {
+    stalled: bool,
+    attempts: AtomicUsize,
+}
+
+impl ExternalSessionStore for CountingFailingStore {
+    fn append<'a>(&'a self, _: &'a SessionKey, _: &'a [Value]) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.stalled {
+                std::future::pending::<()>().await;
+            }
+            Err(Error::InvalidOption("private mirror secret"))
+        })
+    }
+
+    fn append_batch<'a>(&'a self, _: &'a [SessionAppendBatch]) -> StoreFuture<'a, ()> {
+        Box::pin(async move {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.stalled {
+                std::future::pending::<()>().await;
+            }
+            Err(Error::InvalidOption("private mirror secret"))
+        })
+    }
+
+    fn load<'a>(&'a self, _: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn best_effort_mirror_emits_events_and_delivers_result_without_retrying_non_idempotent_or_timeout()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Non-timeout failure on batched frames containing UUID-less tags:
+    // must NOT retry, must invoke callback + emit mirror_error, and must still yield Result.
+    let failing = Arc::new(CountingFailingStore {
+        stalled: false,
+        attempts: AtomicUsize::new(0),
+    });
+    let events = Arc::new(Mutex::new(Vec::<SessionMirrorError>::new()));
+    let events_cb = events.clone();
+    let options = fixture(root, "mirror", failing.clone())
+        .message_buffer_capacity(1)
+        .session_mirror_options(
+            SessionMirrorOptions::new()
+                .mode(SessionMirrorMode::BestEffort)
+                .flush_mode(SessionMirrorFlushMode::Batched)
+                .retry_backoff([Duration::ZERO, Duration::ZERO])
+                .on_error(move |event| events_cb.lock().unwrap().push(event)),
+        )
+        .build();
+    let mut stream = query("test", options).await.unwrap();
+    let mut mirror_errors = Vec::new();
+    let mut saw_result = false;
+    while let Some(item) = stream.next().await {
+        match item.unwrap() {
+            Message::System(sys) if sys.subtype == "mirror_error" => {
+                assert!(!format!("{sys:?}").contains("private"));
+                assert_eq!(sys.session_id.as_deref(), Some(ID));
+                assert!(sys.uuid().is_some());
+                assert!(sys.typed().is_ok());
+                mirror_errors.push(sys);
+            }
+            Message::Result(res) => {
+                assert_eq!(res.session_id, ID);
+                saw_result = true;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    assert!(saw_result, "best-effort mode must still deliver result");
+    assert_eq!(failing.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(mirror_errors.len(), 2, "main and subagent keys reported");
+    {
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].attempts, 1);
+        assert!(!recorded[0].idempotent);
+        assert!(!recorded[0].timed_out);
+        assert!(!format!("{:?}", recorded[0]).contains("private"));
+    }
+
+    // Timeout with independent write_timeout (much shorter than request_timeout):
+    // must not retry, must report timed_out, and must still yield Result.
+    let stalled = Arc::new(CountingFailingStore {
+        stalled: true,
+        attempts: AtomicUsize::new(0),
+    });
+    let timeout_events = Arc::new(Mutex::new(Vec::<SessionMirrorError>::new()));
+    let timeout_cb = timeout_events.clone();
+    let options = fixture(root, "mirror", stalled.clone())
+        .request_timeout(Duration::from_secs(30))
+        .session_mirror_mode(SessionMirrorMode::BestEffort)
+        .session_mirror_flush_mode(SessionMirrorFlushMode::Batched)
+        .session_store_write_timeout(Duration::from_millis(60))
+        .on_session_mirror_error(move |event| timeout_cb.lock().unwrap().push(event))
+        .build();
+    let mut stream = query("test", options).await.unwrap();
+    let mut saw_result = false;
+    let mut saw_mirror_error = false;
+    while let Some(item) = stream.next().await {
+        match item.unwrap() {
+            Message::System(sys) if sys.subtype == "mirror_error" => {
+                assert_eq!(sys.extra.get("timed_out"), Some(&json!(true)));
+                saw_mirror_error = true;
+            }
+            Message::Result(res) => {
+                assert_eq!(res.session_id, ID);
+                saw_result = true;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    assert!(saw_result);
+    assert!(saw_mirror_error);
+    assert_eq!(stalled.attempts.load(Ordering::SeqCst), 1);
+    let recorded = timeout_events.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].timed_out);
+    assert_eq!(recorded[0].attempts, 1);
+}
+
+#[tokio::test]
+async fn batched_flush_mode_defers_and_coalesces_until_result_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = Arc::new(BatchTrackingStore::new());
+    let key = SessionKey::new(root, ID).unwrap();
+
+    let mut stream = query(
+        "test",
+        fixture(root, "mirror", store.clone())
+            .session_mirror_flush_mode(SessionMirrorFlushMode::Batched)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(matches!(first, Message::Result(ref m) if m.session_id == ID));
+    assert!(stream.next().await.is_none());
+
+    // All 3 frames (2 for main + 1 for agent-demo) coalesce into one append_batch of 2 keys.
+    assert_eq!(store.append_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.batch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.max_batch_len.load(Ordering::SeqCst), 2);
+
+    let rows = store.load(&key).await.unwrap().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["message"]["content"], "private");
+    assert_eq!(rows[1]["tag"], "v1");
+    assert_eq!(rows[2]["tag"], "v2");
+    assert_eq!(
+        store.list_subkeys(&key).await.unwrap(),
+        ["subagents/agent-demo"]
+    );
 }

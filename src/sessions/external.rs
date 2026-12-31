@@ -15,11 +15,13 @@ use uuid::Uuid;
 
 use super::{
     ForkSessionOptions, ForkSessionResult, SessionInfo, SessionMessage, SessionQuery,
-    agent_filename, normalize_directory, parse_strict_uuid, paths_match, sanitize_path_str,
+    normalize_directory, parse_strict_uuid, parse_subagent_subpath, paths_match, sanitize_path_str,
     session_not_found, subagent_not_found, subpath_to_agent_id, transcript, validate_agent_id,
     validate_session_tag, validate_session_title,
 };
 use crate::{Error, Result, error::deadline};
+
+const UNSUPPORTED_LIST_SESSIONS: &str = "external store does not support listing";
 
 /// A logical transcript key. Treat these values as data, never as trusted paths.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -85,6 +87,59 @@ pub struct StoredSession {
     pub mtime: u64,
 }
 
+/// Incrementally-maintained summary sidecar for an external session.
+///
+/// Adapters obtain this from [`fold_session_summary`] inside
+/// [`ExternalSessionStore::append`] / [`ExternalSessionStore::append_batch`]
+/// and return the full set from [`ExternalSessionStore::list_session_summaries`].
+/// Persist `data` verbatim without interpreting it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummaryEntry {
+    pub session_id: String,
+    /// Storage write time of the sidecar in Unix epoch milliseconds, using
+    /// the same clock source as [`StoredSession::mtime`].
+    pub mtime: u64,
+    /// Opaque SDK-owned summary state. Persist verbatim without interpreting.
+    pub data: Value,
+}
+
+/// Incrementally fold a batch of appended transcript entries into a
+/// [`SessionSummaryEntry`] sidecar without re-reading prior entries.
+///
+/// Do not call this for subagent keys (`key.subpath.is_some()`). `mtime` is
+/// preserved from `prev` (or set to `0` for a new summary); stamp the adapter's
+/// storage write time before persisting.
+pub fn fold_session_summary(
+    prev: Option<&SessionSummaryEntry>,
+    key: &SessionKey,
+    entries: &[Value],
+) -> Result<SessionSummaryEntry> {
+    if key.subpath.is_some() {
+        return Err(Error::InvalidOption(
+            "cannot fold session summary for a subagent key",
+        ));
+    }
+    let session_id = parse_strict_uuid(&key.session_id)?.to_string();
+    let (prev_data, mtime) = match prev {
+        Some(existing) => {
+            let existing_id = parse_strict_uuid(&existing.session_id)?.to_string();
+            if existing_id != session_id {
+                return Err(Error::InvalidOption(
+                    "previous session summary belongs to a different session",
+                ));
+            }
+            (Some(&existing.data), existing.mtime)
+        }
+        None => (None, 0),
+    };
+    let data = transcript::fold_summary_data(prev_data, entries)?;
+    Ok(SessionSummaryEntry {
+        session_id,
+        mtime,
+        data,
+    })
+}
+
 pub type StoreFuture<'a, T> = BoxFuture<'a, Result<T>>;
 
 /// Storage adapter for raw CLI transcript entries. Append each batch in order,
@@ -108,11 +163,21 @@ pub trait ExternalSessionStore: Send + Sync {
 
     /// Required only for continue_conversation or explicit listings.
     fn list_sessions<'a>(&'a self, _project: &'a str) -> StoreFuture<'a, Vec<StoredSession>> {
-        Box::pin(async {
-            Err(Error::InvalidOption(
-                "external store does not support listing",
-            ))
-        })
+        Box::pin(async { Err(Error::InvalidOption(UNSUPPORTED_LIST_SESSIONS)) })
+    }
+
+    /// Return incrementally-maintained summaries for all main sessions in
+    /// `project`, allowing [`ExternalSessionManager::list_sessions`] to paginate
+    /// without loading every transcript upfront.
+    ///
+    /// Return `Ok(None)` when summaries are not maintained (the default),
+    /// falling back to [`Self::list_sessions`] and lazy per-session loads.
+    /// Return `Ok(Some(entries))` to enable the summary fast path.
+    fn list_session_summaries<'a>(
+        &'a self,
+        _project: &'a str,
+    ) -> StoreFuture<'a, Option<Vec<SessionSummaryEntry>>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Required only for unscoped cross-project listings or lookups (`directory: None`).
@@ -153,12 +218,56 @@ pub(super) async fn call_store<T>(
     let work = async {
         match AssertUnwindSafe(call).catch_unwind().await {
             Ok(Ok(value)) => Ok(value),
+            Ok(Err(Error::Timeout { duration, .. })) => Err(Error::Timeout {
+                operation,
+                duration,
+            }),
             _ => Err(Error::SessionStore { operation }),
         }
     };
     match timeout {
         Some(duration) => deadline(operation, duration, work).await,
         None => work.await,
+    }
+}
+
+async fn call_optional_list_sessions(
+    timeout: Option<Duration>,
+    call: impl Future<Output = Result<Vec<StoredSession>>>,
+) -> Result<Option<Vec<StoredSession>>> {
+    let work = async {
+        match AssertUnwindSafe(call).catch_unwind().await {
+            Ok(Ok(value)) => Ok(Some(value)),
+            Ok(Err(Error::InvalidOption(msg))) if msg == UNSUPPORTED_LIST_SESSIONS => Ok(None),
+            _ => Err(Error::SessionStore {
+                operation: "list_sessions",
+            }),
+        }
+    };
+    match timeout {
+        Some(duration) => deadline("list_sessions", duration, work).await,
+        None => work.await,
+    }
+}
+
+enum ListingSlot {
+    Ready(SessionInfo),
+    Pending { key: SessionKey, mtime: u64 },
+}
+
+impl ListingSlot {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::Ready(info) => &info.session_id,
+            Self::Pending { key, .. } => &key.session_id,
+        }
+    }
+
+    fn sort_key(&self) -> (u64, &str) {
+        match self {
+            Self::Ready(info) => (info.last_modified, &info.session_id),
+            Self::Pending { key, mtime } => (*mtime, &key.session_id),
+        }
     }
 }
 
@@ -213,8 +322,9 @@ impl ExternalSessionManager {
         &self.store
     }
 
-    /// Order newest first. For a UUID present in several projects, the newest
-    /// transcript supplies the listing. A lookup by UUID alone rejects ambiguity.
+    /// Order newest first. Uses [`ExternalSessionStore::list_session_summaries`]
+    /// when available to avoid loading transcripts upfront, and lazily loads
+    /// missing, stale, or unindexed transcripts only as needed for pagination.
     pub async fn list_sessions(&self, options: SessionQuery) -> Result<Vec<SessionInfo>> {
         let scope = options
             .directory
@@ -231,54 +341,163 @@ impl ExternalSessionManager {
             projects
         };
 
-        let mut by_id = HashMap::<String, SessionInfo>::new();
+        let mut slots = Vec::new();
         for project_key in projects {
             validate_stored_project_key(&project_key)?;
-            let stored_sessions = call_store(
-                "list_sessions",
+            let summaries = call_store(
+                "list_session_summaries",
                 self.timeout,
-                self.store.list_sessions(&project_key),
+                self.store.list_session_summaries(&project_key),
             )
             .await?;
-            for stored in stored_sessions {
-                let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
-                    continue;
-                };
-                let canonical = uuid.to_string();
-                let key = SessionKey {
-                    project_key: project_key.clone(),
-                    session_id: canonical.clone(),
-                    subpath: None,
-                };
-                let Some(entries) = self.load_non_empty(&key).await? else {
-                    continue;
-                };
-                let extracted =
-                    transcript::metadata_from_entries(&entries, &canonical, Some(stored.mtime))?;
-                if let Some(target) = scope.as_deref()
-                    && let Some(cwd) = extracted.cwd.as_deref()
-                    && !paths_match(cwd, target)
-                {
-                    continue;
+
+            if let Some(summary_entries) = summaries {
+                let stored_sessions = call_optional_list_sessions(
+                    self.timeout,
+                    self.store.list_sessions(&project_key),
+                )
+                .await?;
+                if let Some(stored_sessions) = stored_sessions {
+                    let mut known_mtimes = HashMap::<String, u64>::new();
+                    for stored in stored_sessions {
+                        let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
+                            continue;
+                        };
+                        let canonical = uuid.to_string();
+                        known_mtimes
+                            .entry(canonical)
+                            .and_modify(|mtime| *mtime = (*mtime).max(stored.mtime))
+                            .or_insert(stored.mtime);
+                    }
+                    let mut fresh_ids = HashSet::new();
+                    for summary in summary_entries {
+                        let Ok(uuid) = parse_strict_uuid(&summary.session_id) else {
+                            continue;
+                        };
+                        let canonical = uuid.to_string();
+                        let Some(&known_mtime) = known_mtimes.get(&canonical) else {
+                            continue;
+                        };
+                        if summary.mtime < known_mtime {
+                            continue;
+                        }
+                        fresh_ids.insert(canonical.clone());
+                        let extracted = transcript::metadata_from_summary_data(
+                            &summary.data,
+                            &canonical,
+                            summary.mtime,
+                        )?;
+                        if let Some(target) = scope.as_deref()
+                            && let Some(cwd) = extracted.cwd.as_deref()
+                            && !paths_match(cwd, target)
+                        {
+                            continue;
+                        }
+                        if let Some(info) = extracted.info {
+                            slots.push(ListingSlot::Ready(info));
+                        }
+                    }
+                    for (canonical, mtime) in known_mtimes {
+                        if !fresh_ids.contains(&canonical) {
+                            slots.push(ListingSlot::Pending {
+                                key: SessionKey {
+                                    project_key: project_key.clone(),
+                                    session_id: canonical,
+                                    subpath: None,
+                                },
+                                mtime,
+                            });
+                        }
+                    }
+                } else {
+                    for summary in summary_entries {
+                        let Ok(uuid) = parse_strict_uuid(&summary.session_id) else {
+                            continue;
+                        };
+                        let canonical = uuid.to_string();
+                        let extracted = transcript::metadata_from_summary_data(
+                            &summary.data,
+                            &canonical,
+                            summary.mtime,
+                        )?;
+                        if let Some(target) = scope.as_deref()
+                            && let Some(cwd) = extracted.cwd.as_deref()
+                            && !paths_match(cwd, target)
+                        {
+                            continue;
+                        }
+                        if let Some(info) = extracted.info {
+                            slots.push(ListingSlot::Ready(info));
+                        }
+                    }
                 }
-                let Some(info) = extracted.info else {
-                    continue;
-                };
-                if by_id
-                    .get(&canonical)
-                    .is_none_or(|old| old.last_modified < info.last_modified)
-                {
-                    by_id.insert(canonical, info);
+            } else {
+                let stored_sessions = call_store(
+                    "list_sessions",
+                    self.timeout,
+                    self.store.list_sessions(&project_key),
+                )
+                .await?;
+                for stored in stored_sessions {
+                    let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
+                        continue;
+                    };
+                    slots.push(ListingSlot::Pending {
+                        key: SessionKey {
+                            project_key: project_key.clone(),
+                            session_id: uuid.to_string(),
+                            subpath: None,
+                        },
+                        mtime: stored.mtime,
+                    });
                 }
             }
         }
-        let mut sessions: Vec<_> = by_id.into_values().collect();
-        sessions.sort_by(|a, b| {
-            b.last_modified
-                .cmp(&a.last_modified)
-                .then_with(|| b.session_id.cmp(&a.session_id))
-        });
-        Ok(options.page(sessions.into_iter()))
+
+        slots.sort_by(|a, b| b.sort_key().cmp(&a.sort_key()));
+        let limit = options.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut skipped = 0usize;
+        let mut results = Vec::new();
+        for slot in slots {
+            if results.len() >= limit {
+                break;
+            }
+            if seen_ids.contains(slot.session_id()) {
+                continue;
+            }
+            let info = match slot {
+                ListingSlot::Ready(info) => info,
+                ListingSlot::Pending { key, mtime } => {
+                    let Some(entries) = self.load_non_empty(&key).await? else {
+                        continue;
+                    };
+                    let extracted =
+                        transcript::metadata_from_entries(&entries, &key.session_id, Some(mtime))?;
+                    if let Some(target) = scope.as_deref()
+                        && let Some(cwd) = extracted.cwd.as_deref()
+                        && !paths_match(cwd, target)
+                    {
+                        continue;
+                    }
+                    let Some(info) = extracted.info else {
+                        continue;
+                    };
+                    info
+                }
+            };
+            seen_ids.insert(info.session_id.clone());
+            if skipped < options.offset {
+                skipped += 1;
+                continue;
+            }
+            results.push(info);
+        }
+        Ok(results)
     }
 
     /// Read metadata by UUID. A missing, empty or sidechain transcript yields `None`.
@@ -307,11 +526,17 @@ impl ExternalSessionManager {
         let chain =
             transcript::chain_from_entries(found.entries, None, transcript::ChainMode::Main)?;
         Ok(options.page(chain.into_iter().filter_map(|entry| {
-            transcript::message(entry, &found.key.session_id, transcript::ChainMode::Main)
+            transcript::message(
+                entry,
+                &found.key.session_id,
+                transcript::ChainMode::Main,
+                None,
+            )
         })))
     }
 
-    /// List validated subagent IDs persisted for the given session, sorted alphabetically.
+    /// List validated subagent IDs persisted for the given session (including
+    /// nested subagent paths), sorted alphabetically.
     pub async fn list_subagents(
         &self,
         session_id: &str,
@@ -337,7 +562,8 @@ impl ExternalSessionManager {
     }
 
     /// Reconstruct a subagent's independent conversation history in chronological
-    /// order, including sidechain entries and parallel tool calls/results.
+    /// order, including nested subagent paths, sidechain entries, parallel tool
+    /// calls/results, and parent linkage from `agent_metadata` entries.
     /// Applies pagination to visible messages.
     pub async fn get_subagent_messages(
         &self,
@@ -350,16 +576,48 @@ impl ExternalSessionManager {
             .find(session_id, options.directory.as_deref(), false)
             .await?
             .ok_or_else(session_not_found)?;
-        let subkey = found.key.with_subagent(agent_id)?;
+        let subkeys = call_store(
+            "list_subkeys",
+            self.timeout,
+            self.store.list_subkeys(&found.key),
+        )
+        .await?;
+        let subpath = if subkeys.is_empty() {
+            format!("subagents/agent-{agent_id}")
+        } else {
+            let mut matches = Vec::new();
+            for candidate in subkeys {
+                if subpath_to_agent_id(&candidate)? == agent_id {
+                    matches.push(candidate);
+                }
+            }
+            if matches.len() > 1 {
+                return Err(Error::InvalidOption(
+                    "ambiguous subagent ID across nested subagent paths",
+                ));
+            }
+            matches.pop().ok_or_else(subagent_not_found)?
+        };
+        let subkey = SessionKey {
+            subpath: Some(subpath),
+            ..found.key.clone()
+        };
         let entries = call_store("load", self.timeout, self.store.load(&subkey))
             .await?
             .ok_or_else(subagent_not_found)?;
-        let chain = transcript::chain_from_entries(entries, None, transcript::ChainMode::Subagent)?;
+        let (meta, transcript_rows) = transcript::split_agent_metadata(entries)?;
+        let parent = match meta {
+            Some(ref value) => transcript::parse_subagent_parent(value)?,
+            None => transcript::SubagentParent::default(),
+        };
+        let chain =
+            transcript::chain_from_entries(transcript_rows, None, transcript::ChainMode::Subagent)?;
         Ok(options.page(chain.into_iter().filter_map(|entry| {
             transcript::message(
                 entry,
                 &found.key.session_id,
                 transcript::ChainMode::Subagent,
+                Some(&parent),
             )
         })))
     }
@@ -492,7 +750,7 @@ impl ExternalSessionManager {
         .await?;
         let mut validated = Vec::with_capacity(subkeys.len());
         for subpath in subkeys {
-            agent_filename(&subpath)?;
+            parse_subagent_subpath(&subpath)?;
             validated.push(SessionKey {
                 subpath: Some(subpath),
                 ..found.key.clone()
@@ -636,7 +894,8 @@ fn validate_session_key(key: &SessionKey) -> Result<()> {
     }
     parse_strict_uuid(&key.session_id)?;
     if let Some(subpath) = key.subpath.as_deref() {
-        agent_filename(subpath).map_err(|_| Error::InvalidOption("invalid subagent subpath"))?;
+        parse_subagent_subpath(subpath)
+            .map_err(|_| Error::InvalidOption("invalid subagent subpath"))?;
     }
     Ok(())
 }
@@ -646,6 +905,22 @@ struct Transcript {
     entries: Vec<Value>,
     ids: HashSet<String>,
     mtime: u64,
+    summary: Option<SessionSummaryEntry>,
+}
+
+#[derive(Default)]
+struct InMemoryState {
+    data: BTreeMap<SessionKey, Transcript>,
+    last_mtime: u64,
+}
+
+impl InMemoryState {
+    fn next_mtime(&mut self) -> Result<u64> {
+        let now = current_unix_millis()?;
+        let mtime = now.max(self.last_mtime.saturating_add(1));
+        self.last_mtime = mtime;
+        Ok(mtime)
+    }
 }
 
 fn current_unix_millis() -> Result<u64> {
@@ -657,7 +932,13 @@ fn current_unix_millis() -> Result<u64> {
         .map_err(|_| Error::Protocol("storage timestamp outside supported range"))
 }
 
-fn append_transcript_entries(transcript: &mut Transcript, entries: &[Value], mtime: u64) {
+fn append_transcript_entries(
+    key: &SessionKey,
+    transcript: &mut Transcript,
+    entries: &[Value],
+    mtime: u64,
+) -> Result<()> {
+    let mut inserted = Vec::with_capacity(entries.len());
     for entry in entries {
         if let Some(id) = entry["uuid"].as_str()
             && !transcript.ids.insert(id.to_owned())
@@ -665,14 +946,21 @@ fn append_transcript_entries(transcript: &mut Transcript, entries: &[Value], mti
             continue;
         }
         transcript.entries.push(entry.clone());
+        inserted.push(entry.clone());
     }
     transcript.mtime = mtime;
+    if key.subpath.is_none() && parse_strict_uuid(&key.session_id).is_ok() {
+        let mut folded = fold_session_summary(transcript.summary.as_ref(), key, &inserted)?;
+        folded.mtime = mtime;
+        transcript.summary = Some(folded);
+    }
+    Ok(())
 }
 
 /// In-memory reference adapter for tests and short-lived applications.
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    data: Mutex<BTreeMap<SessionKey, Transcript>>,
+    state: Mutex<InMemoryState>,
 }
 
 impl InMemorySessionStore {
@@ -690,10 +978,10 @@ impl ExternalSessionStore for InMemorySessionStore {
             if !entries.iter().all(Value::is_object) {
                 return Err(Error::Protocol("invalid session store entry"));
             }
-            let now = current_unix_millis()?;
-            let mut data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            let transcript = data.entry(key.clone()).or_default();
-            append_transcript_entries(transcript, entries, now);
+            let mut state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            let now = state.next_mtime()?;
+            let transcript = state.data.entry(key.clone()).or_default();
+            append_transcript_entries(key, transcript, entries, now)?;
             Ok(())
         })
     }
@@ -709,14 +997,14 @@ impl ExternalSessionStore for InMemorySessionStore {
             {
                 return Err(Error::Protocol("invalid session store entry"));
             }
-            let now = current_unix_millis()?;
-            let mut data = self.data.lock().map_err(|_| Error::TaskFailed)?;
+            let mut state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            let now = state.next_mtime()?;
             for batch in batches {
                 if batch.entries.is_empty() {
                     continue;
                 }
-                let transcript = data.entry(batch.key.clone()).or_default();
-                append_transcript_entries(transcript, &batch.entries, now);
+                let transcript = state.data.entry(batch.key.clone()).or_default();
+                append_transcript_entries(&batch.key, transcript, &batch.entries, now)?;
             }
             Ok(())
         })
@@ -724,15 +1012,19 @@ impl ExternalSessionStore for InMemorySessionStore {
 
     fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
         Box::pin(async move {
-            let data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            Ok(data.get(key).map(|transcript| transcript.entries.clone()))
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            Ok(state
+                .data
+                .get(key)
+                .map(|transcript| transcript.entries.clone()))
         })
     }
 
     fn list_sessions<'a>(&'a self, project: &'a str) -> StoreFuture<'a, Vec<StoredSession>> {
         Box::pin(async move {
-            let data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            Ok(data
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            Ok(state
+                .data
                 .iter()
                 .filter(|(key, _)| key.project_key == project && key.subpath.is_none())
                 .map(|(key, transcript)| StoredSession {
@@ -743,11 +1035,28 @@ impl ExternalSessionStore for InMemorySessionStore {
         })
     }
 
+    fn list_session_summaries<'a>(
+        &'a self,
+        project: &'a str,
+    ) -> StoreFuture<'a, Option<Vec<SessionSummaryEntry>>> {
+        Box::pin(async move {
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            Ok(Some(
+                state
+                    .data
+                    .iter()
+                    .filter(|(key, _)| key.project_key == project && key.subpath.is_none())
+                    .filter_map(|(_, transcript)| transcript.summary.clone())
+                    .collect(),
+            ))
+        })
+    }
+
     fn list_projects<'a>(&'a self) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let data = self.data.lock().map_err(|_| Error::TaskFailed)?;
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
             let mut projects = Vec::new();
-            for key in data.keys() {
+            for key in state.data.keys() {
                 if key.subpath.is_none()
                     && projects.last().map(String::as_str) != Some(key.project_key.as_str())
                 {
@@ -760,15 +1069,16 @@ impl ExternalSessionStore for InMemorySessionStore {
 
     fn stat<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<u64>> {
         Box::pin(async move {
-            let data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            Ok(data.get(key).map(|transcript| transcript.mtime))
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            Ok(state.data.get(key).map(|transcript| transcript.mtime))
         })
     }
 
     fn list_subkeys<'a>(&'a self, main: &'a SessionKey) -> StoreFuture<'a, Vec<String>> {
         Box::pin(async move {
-            let data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            Ok(data
+            let state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            Ok(state
+                .data
                 .keys()
                 .filter(|k| k.project_key == main.project_key && k.session_id == main.session_id)
                 .filter_map(|key| key.subpath.clone())
@@ -778,8 +1088,8 @@ impl ExternalSessionStore for InMemorySessionStore {
 
     fn delete<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, ()> {
         Box::pin(async move {
-            let mut data = self.data.lock().map_err(|_| Error::TaskFailed)?;
-            data.retain(|k, _| {
+            let mut state = self.state.lock().map_err(|_| Error::TaskFailed)?;
+            state.data.retain(|k, _| {
                 k.project_key != key.project_key
                     || k.session_id != key.session_id
                     || (key.subpath.is_some() && key.subpath != k.subpath)

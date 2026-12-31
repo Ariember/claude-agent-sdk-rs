@@ -553,3 +553,220 @@ async fn builder_sdk_mcp_server_coexists_with_raw_mcp_server() {
     .unwrap();
     assert_eq!(raw_reply["result"]["raw"], true);
 }
+
+#[tokio::test]
+async fn supports_annotations_search_hints_instructions_structured_results_and_policies() {
+    let output_schema = json!({
+        "type": "object",
+        "properties": {
+            "sum": { "type": "integer" }
+        },
+        "required": ["sum"],
+        "additionalProperties": false
+    });
+
+    let server = McpServer::new("analytics", "1.0.0")
+        .unwrap()
+        .instructions("Use structured_sum for exact totals.")
+        .always_load(true)
+        .tool_with_options(
+            "structured_sum",
+            "Compute sum and return structured result",
+            add_schema(),
+            McpToolOptions::new()
+                .with_annotations(
+                    McpToolAnnotations::new()
+                        .with_title("Structured Sum")
+                        .with_read_only(true)
+                        .with_destructive(false)
+                        .with_idempotent(true)
+                        .with_open_world(false),
+                )
+                .with_search_hint("add integers structured math")
+                .with_max_result_size_chars(128_000)
+                .with_output_schema(output_schema.clone())
+                .with_permission_policy(McpToolPermissionPolicy::AlwaysAsk)
+                .with_meta_entry("vendor/version", json!(2)),
+            |args| async move {
+                let sum = args["a"].as_i64().unwrap() + args["b"].as_i64().unwrap();
+                let mut meta = Map::new();
+                meta.insert("traceId".into(), json!("t-1"));
+                Ok(McpToolResult::text(format!("sum={sum}"))
+                    .with_structured_content(json!({ "sum": sum }))
+                    .with_content(McpContent::resource_link("https://example.invalid/r", "r"))
+                    .with_content(McpContent::audio("AAAA", "audio/wav"))
+                    .with_content(McpContent::resource(McpEmbeddedResource::text(
+                        "file:///note.txt",
+                        "ok",
+                    )))
+                    .with_meta(meta))
+            },
+        )
+        .unwrap()
+        .tool_with_options(
+            "deferred_drop",
+            "Destructive deferred tool",
+            empty_object_schema(),
+            McpToolOptions::new()
+                .with_always_load(false)
+                .with_output_schema(output_schema.clone())
+                .with_permission_policy(McpToolPermissionPolicy::AlwaysDeny),
+            |_| async { Ok(McpToolResult::error("blocked in handler")) },
+        )
+        .unwrap()
+        .tool_with_options(
+            "bad_structured",
+            "Returns malformed structured output",
+            empty_object_schema(),
+            McpToolOptions::new().with_output_schema(output_schema.clone()),
+            |_| async { Ok(McpToolResult::structured(json!({ "wrong": "secret-val" }))) },
+        )
+        .unwrap()
+        .tool(
+            "non_object_structured",
+            "Returns non-object structuredContent",
+            empty_object_schema(),
+            |_| async { Ok(McpToolResult::structured(json!(["secret-item"]))) },
+        )
+        .unwrap();
+
+    // Per-tool policies are captured in registration order.
+    assert_eq!(
+        server.tool_policies(),
+        [
+            McpServerToolPolicy::always_ask("structured_sum"),
+            McpServerToolPolicy::always_deny("deferred_drop"),
+        ]
+    );
+
+    // Initialize includes instructions.
+    let init = server
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        init["result"]["instructions"],
+        "Use structured_sum for exact totals."
+    );
+
+    // tools/list emits annotations, outputSchema, and _meta (with per-tool alwaysLoad override).
+    let list = server
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools[0]["annotations"],
+        json!({
+            "title": "Structured Sum",
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    assert_eq!(tools[0]["outputSchema"], output_schema);
+    assert_eq!(
+        tools[0]["_meta"],
+        json!({
+            "anthropic/alwaysLoad": true,
+            "anthropic/searchHint": "add integers structured math",
+            "anthropic/maxResultSizeChars": 128_000,
+            "vendor/version": 2
+        })
+    );
+    assert_eq!(tools[1]["_meta"], json!({ "anthropic/alwaysLoad": false }));
+    assert!(tools[1].get("annotations").is_none());
+
+    // Valid structuredContent + rich content blocks pass through.
+    let ok = server
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "structured_sum", "arguments": { "a": 7, "b": 8 } }
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok["result"]["structuredContent"], json!({ "sum": 15 }));
+    assert_eq!(ok["result"]["_meta"], json!({ "traceId": "t-1" }));
+    assert_eq!(ok["result"]["content"][1]["type"], "resource_link");
+    assert_eq!(ok["result"]["content"][2]["type"], "audio");
+    assert_eq!(ok["result"]["content"][3]["type"], "resource");
+
+    // Tool-level isError bypasses outputSchema enforcement (matches MCP SDK).
+    let tool_err = server
+        .handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "deferred_drop", "arguments": {} }
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool_err["result"]["isError"], true);
+
+    // Invalid structuredContent fails with redacted JSON-RPC internal error.
+    for tool_name in ["bad_structured", "non_object_structured"] {
+        let reply = server
+            .handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": {} }
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["error"]["code"], INTERNAL_ERROR);
+        assert!(!reply.to_string().contains("secret-"));
+    }
+
+    // Rejects invalid search_hint, zero max_result_size_chars, and SDK always_allow.
+    assert!(matches!(
+        McpServer::new("s", "1").unwrap().tool_with_options(
+            "t",
+            "d",
+            empty_object_schema(),
+            McpToolOptions::new().with_search_hint("   "),
+            |_| async { Ok(McpToolResult::text("ok")) }
+        ),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(matches!(
+        McpServer::new("s", "1").unwrap().tool_with_options(
+            "t",
+            "d",
+            empty_object_schema(),
+            McpToolOptions::new().with_max_result_size_chars(0),
+            |_| async { Ok(McpToolResult::text("ok")) }
+        ),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(matches!(
+        McpServer::new("s", "1")
+            .unwrap()
+            .tool_policy("t", McpToolPermissionPolicy::AlwaysAllow),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(matches!(
+        McpServer::new("s", "1")
+            .unwrap()
+            .with_tool_policies([McpServerToolPolicy::always_ask("t")
+                .with_org_max_permission(McpOrgMaxPermission::Ask)]),
+        Err(Error::InvalidOption(_))
+    ));
+}

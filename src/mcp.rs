@@ -28,9 +28,64 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+pub(crate) fn validate_tool_name(name: &str) -> Result<()> {
+    if !(1..=128).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+    {
+        return Err(Error::InvalidOption("invalid MCP tool name"));
+    }
+    Ok(())
+}
+
+/// Embedded resource payload for [`McpContent::Resource`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum McpEmbeddedResource {
+    /// UTF-8 text resource.
+    Text {
+        uri: String,
+        text: String,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    /// Base64-encoded binary resource.
+    Blob {
+        uri: String,
+        blob: String,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+impl McpEmbeddedResource {
+    /// Creates a text embedded resource.
+    pub fn text(uri: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::Text {
+            uri: uri.into(),
+            text: text.into(),
+            mime_type: None,
+        }
+    }
+
+    /// Creates a base64 binary embedded resource.
+    pub fn blob(
+        uri: impl Into<String>,
+        blob: impl Into<String>,
+        mime_type: impl Into<String>,
+    ) -> Self {
+        Self::Blob {
+            uri: uri.into(),
+            blob: blob.into(),
+            mime_type: Some(mime_type.into()),
+        }
+    }
+}
+
 /// A single content item returned from an MCP tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpContent {
     /// Plain text output.
     Text { text: String },
@@ -40,6 +95,23 @@ pub enum McpContent {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    /// Base64-encoded audio output with its MIME type.
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    /// Link to an external or server-hosted resource.
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    /// Embedded text or binary resource payload.
+    Resource { resource: McpEmbeddedResource },
 }
 
 impl McpContent {
@@ -55,17 +127,273 @@ impl McpContent {
             mime_type: mime_type.into(),
         }
     }
+
+    /// Creates a base64 audio content block.
+    pub fn audio(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self::Audio {
+            data: data.into(),
+            mime_type: mime_type.into(),
+        }
+    }
+
+    /// Creates a `resource_link` content block.
+    pub fn resource_link(uri: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::ResourceLink {
+            uri: uri.into(),
+            name: name.into(),
+            description: None,
+            mime_type: None,
+        }
+    }
+
+    /// Creates an embedded resource content block.
+    pub fn resource(resource: McpEmbeddedResource) -> Self {
+        Self::Resource { resource }
+    }
+}
+
+/// MCP tool annotations advertised in `tools/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolAnnotations {
+    /// Human-readable display title for the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Indicates the tool does not modify its environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// Indicates the tool may perform destructive updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    /// Indicates repeated calls with the same arguments have no extra effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    /// Indicates the tool may interact with an open world of external entities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Creates empty tool annotations.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the tool display title.
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// Sets `readOnlyHint`.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only_hint = Some(read_only);
+        self
+    }
+
+    /// Sets `destructiveHint`.
+    pub fn with_destructive(mut self, destructive: bool) -> Self {
+        self.destructive_hint = Some(destructive);
+        self
+    }
+
+    /// Sets `idempotentHint`.
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent_hint = Some(idempotent);
+        self
+    }
+
+    /// Sets `openWorldHint`.
+    pub fn with_open_world(mut self, open_world: bool) -> Self {
+        self.open_world_hint = Some(open_world);
+        self
+    }
+
+    /// Returns `true` when no annotation fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.read_only_hint.is_none()
+            && self.destructive_hint.is_none()
+            && self.idempotent_hint.is_none()
+            && self.open_world_hint.is_none()
+    }
+}
+
+/// Per-tool permission policy for an MCP server tool.
+///
+/// On in-process SDK MCP servers, the CLI honors `AlwaysAsk` and `AlwaysDeny`;
+/// `AlwaysAllow` is only honored on remote HTTP/SSE servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolPermissionPolicy {
+    AlwaysAllow,
+    AlwaysAsk,
+    AlwaysDeny,
+}
+
+/// Organization admin per-tool permission ceiling (remote HTTP/SSE servers only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpOrgMaxPermission {
+    Allow,
+    Ask,
+    Blocked,
+}
+
+/// Per-tool permission policy entry sent in `initialize` (`sdkMcpServerConfigs`)
+/// and `mcp_set_servers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerToolPolicy {
+    /// Unqualified MCP tool name on this server.
+    pub name: String,
+    /// Per-tool permission rule (`always_allow`, `always_ask`, or `always_deny`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<McpToolPermissionPolicy>,
+    /// Optional org ceiling for remote HTTP/SSE servers (`allow`, `ask`, or `blocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_max_permission: Option<McpOrgMaxPermission>,
+}
+
+impl McpServerToolPolicy {
+    /// Creates a policy entry naming a tool without an explicit policy override.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            permission_policy: None,
+            org_max_permission: None,
+        }
+    }
+
+    /// Creates an `always_ask` policy entry for the named tool.
+    pub fn always_ask(name: impl Into<String>) -> Self {
+        Self::new(name).with_permission_policy(McpToolPermissionPolicy::AlwaysAsk)
+    }
+
+    /// Creates an `always_deny` policy entry for the named tool.
+    pub fn always_deny(name: impl Into<String>) -> Self {
+        Self::new(name).with_permission_policy(McpToolPermissionPolicy::AlwaysDeny)
+    }
+
+    /// Creates an `always_allow` policy entry for a remote HTTP/SSE server tool.
+    pub fn always_allow(name: impl Into<String>) -> Self {
+        Self::new(name).with_permission_policy(McpToolPermissionPolicy::AlwaysAllow)
+    }
+
+    /// Sets the `permission_policy` field.
+    pub fn with_permission_policy(mut self, policy: McpToolPermissionPolicy) -> Self {
+        self.permission_policy = Some(policy);
+        self
+    }
+
+    /// Sets the `org_max_permission` ceiling (remote HTTP/SSE servers only).
+    pub fn with_org_max_permission(mut self, max: McpOrgMaxPermission) -> Self {
+        self.org_max_permission = Some(max);
+        self
+    }
+
+    pub(crate) fn validate(&self, sdk_server: bool) -> Result<()> {
+        validate_tool_name(&self.name)?;
+        if sdk_server {
+            if self.permission_policy == Some(McpToolPermissionPolicy::AlwaysAllow) {
+                return Err(Error::InvalidOption(
+                    "SDK MCP tool policies only support always_ask and always_deny",
+                ));
+            }
+            if self.org_max_permission.is_some() {
+                return Err(Error::InvalidOption(
+                    "org_max_permission is not supported on SDK MCP servers",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional metadata, search hints, output schema, and permission policy for an
+/// in-process [`McpServer`] tool registered with [`McpServer::tool_with_options`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpToolOptions {
+    /// MCP tool annotations advertised in `tools/list`.
+    pub annotations: Option<McpToolAnnotations>,
+    /// Short phrase placed in `_meta["anthropic/searchHint"]` to aid tool search.
+    pub search_hint: Option<String>,
+    /// Sets `_meta["anthropic/alwaysLoad"]` to opt this tool into/out of deferred loading.
+    pub always_load: Option<bool>,
+    /// Sets `_meta["anthropic/maxResultSizeChars"]` inline result threshold for Claude Code.
+    pub max_result_size_chars: Option<u64>,
+    /// Optional JSON Schema (`"type": "object"`) describing `structuredContent` outputs.
+    pub output_schema: Option<Value>,
+    /// Optional per-tool permission policy (`AlwaysAsk` or `AlwaysDeny` on SDK servers).
+    pub permission_policy: Option<McpToolPermissionPolicy>,
+    /// Additional `_meta` entries advertised in `tools/list`.
+    pub meta: Map<String, Value>,
+}
+
+impl McpToolOptions {
+    /// Creates empty tool options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets MCP tool annotations.
+    pub fn with_annotations(mut self, annotations: McpToolAnnotations) -> Self {
+        self.annotations = Some(annotations);
+        self
+    }
+
+    /// Sets the tool search hint (`_meta["anthropic/searchHint"]`).
+    pub fn with_search_hint(mut self, hint: impl Into<String>) -> Self {
+        self.search_hint = Some(hint.into());
+        self
+    }
+
+    /// Sets `_meta["anthropic/alwaysLoad"]`.
+    pub fn with_always_load(mut self, always_load: bool) -> Self {
+        self.always_load = Some(always_load);
+        self
+    }
+
+    /// Sets `_meta["anthropic/maxResultSizeChars"]`.
+    pub fn with_max_result_size_chars(mut self, max_chars: u64) -> Self {
+        self.max_result_size_chars = Some(max_chars);
+        self
+    }
+
+    /// Sets the tool's `outputSchema` (must have `"type": "object"`).
+    pub fn with_output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    /// Sets the tool's per-tool permission policy (`AlwaysAsk` or `AlwaysDeny`).
+    pub fn with_permission_policy(mut self, policy: McpToolPermissionPolicy) -> Self {
+        self.permission_policy = Some(policy);
+        self
+    }
+
+    /// Inserts a custom key-value pair into `_meta`.
+    pub fn with_meta_entry(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.meta.insert(key.into(), value);
+        self
+    }
 }
 
 /// Tool invocation result returned by an in-process [`McpServer`] tool handler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolResult {
     /// Content blocks returned to the client and model.
+    #[serde(default)]
     pub content: Vec<McpContent>,
+    /// Optional structured JSON object payload (`structuredContent` on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
     /// Marks this result as a tool-level error shown to the model.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// Optional MCP `_meta` object attached to the tool result.
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Map<String, Value>>,
 }
 
 impl McpToolResult {
@@ -73,7 +401,9 @@ impl McpToolResult {
     pub fn new(content: Vec<McpContent>) -> Self {
         Self {
             content,
+            structured_content: None,
             is_error: false,
+            meta: None,
         }
     }
 
@@ -82,11 +412,25 @@ impl McpToolResult {
         Self::new(vec![McpContent::text(text)])
     }
 
+    /// Creates a successful structured result carrying `structuredContent`.
+    ///
+    /// `structured_content` must be a JSON object when serialized over MCP.
+    pub fn structured(structured_content: Value) -> Self {
+        Self {
+            content: Vec::new(),
+            structured_content: Some(structured_content),
+            is_error: false,
+            meta: None,
+        }
+    }
+
     /// Creates a tool-level error result (`isError: true`) with a text message.
     pub fn error(message: impl Into<String>) -> Self {
         Self {
             content: vec![McpContent::text(message)],
+            structured_content: None,
             is_error: true,
+            meta: None,
         }
     }
 
@@ -101,9 +445,21 @@ impl McpToolResult {
         self
     }
 
+    /// Attaches a structured JSON object payload (`structuredContent`).
+    pub fn with_structured_content(mut self, structured_content: Value) -> Self {
+        self.structured_content = Some(structured_content);
+        self
+    }
+
     /// Sets the `isError` flag on this result.
     pub fn with_is_error(mut self, is_error: bool) -> Self {
         self.is_error = is_error;
+        self
+    }
+
+    /// Attaches an MCP `_meta` object to this result.
+    pub fn with_meta(mut self, meta: Map<String, Value>) -> Self {
+        self.meta = (!meta.is_empty()).then_some(meta);
         self
     }
 }
@@ -113,6 +469,10 @@ struct RegisteredTool {
     description: String,
     input_schema: Value,
     validator: Validator,
+    output_schema: Option<Value>,
+    output_validator: Option<Validator>,
+    annotations: Option<McpToolAnnotations>,
+    meta: Map<String, Value>,
     handler: Callback<Value, Result<McpToolResult>>,
 }
 
@@ -122,8 +482,11 @@ struct RegisteredTool {
 pub struct McpServer {
     name: String,
     version: String,
+    instructions: Option<String>,
+    always_load: bool,
     tools: Vec<Arc<RegisteredTool>>,
     tool_index: HashMap<String, usize>,
+    tool_policies: Vec<McpServerToolPolicy>,
 }
 
 impl fmt::Debug for McpServer {
@@ -151,8 +514,11 @@ impl McpServer {
         Ok(Self {
             name,
             version,
+            instructions: None,
+            always_load: false,
             tools: Vec::new(),
             tool_index: HashMap::new(),
+            tool_policies: Vec::new(),
         })
     }
 
@@ -166,12 +532,83 @@ impl McpServer {
         &self.version
     }
 
+    /// Returns the per-tool permission policies declared on this server.
+    pub fn tool_policies(&self) -> &[McpServerToolPolicy] {
+        &self.tool_policies
+    }
+
+    /// Sets optional server instructions returned from MCP `initialize`.
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        let instructions = instructions.into();
+        self.instructions = (!instructions.is_empty()).then_some(instructions);
+        self
+    }
+
+    /// When `true`, sets `_meta["anthropic/alwaysLoad"] = true` on every tool
+    /// unless overridden per tool.
+    pub fn always_load(mut self, always_load: bool) -> Self {
+        self.always_load = always_load;
+        self
+    }
+
+    /// Declares or replaces a per-tool permission policy (`AlwaysAsk` or `AlwaysDeny`)
+    /// for a tool on this server.
+    pub fn tool_policy(
+        mut self,
+        tool_name: impl Into<String>,
+        policy: McpToolPermissionPolicy,
+    ) -> Result<Self> {
+        let entry = McpServerToolPolicy::new(tool_name).with_permission_policy(policy);
+        entry.validate(true)?;
+        self.upsert_tool_policy(entry);
+        Ok(self)
+    }
+
+    /// Declares `always_ask` for the named tool on this server.
+    pub fn always_ask_tool(self, tool_name: impl Into<String>) -> Result<Self> {
+        self.tool_policy(tool_name, McpToolPermissionPolicy::AlwaysAsk)
+    }
+
+    /// Declares `always_deny` for the named tool on this server.
+    pub fn always_deny_tool(self, tool_name: impl Into<String>) -> Result<Self> {
+        self.tool_policy(tool_name, McpToolPermissionPolicy::AlwaysDeny)
+    }
+
+    /// Replaces the server's per-tool permission policies.
+    pub fn with_tool_policies(
+        mut self,
+        policies: impl IntoIterator<Item = McpServerToolPolicy>,
+    ) -> Result<Self> {
+        let mut validated = Vec::new();
+        for policy in policies {
+            policy.validate(true)?;
+            validated.push(policy);
+        }
+        self.tool_policies.clear();
+        for policy in validated {
+            self.upsert_tool_policy(policy);
+        }
+        Ok(self)
+    }
+
+    fn upsert_tool_policy(&mut self, entry: McpServerToolPolicy) {
+        if let Some(existing) = self
+            .tool_policies
+            .iter_mut()
+            .find(|existing| existing.name == entry.name)
+        {
+            *existing = entry;
+        } else {
+            self.tool_policies.push(entry);
+        }
+    }
+
     /// Registers a tool and compiles its JSON Schema input validator.
     ///
     /// Fails if the tool name is invalid or duplicated, or if `input_schema` fails
     /// compilation (including schemas whose root is not `"type": "object"`).
     pub fn tool<F, Fut>(
-        mut self,
+        self,
         name: impl Into<String>,
         description: impl Into<String>,
         input_schema: Value,
@@ -181,18 +618,72 @@ impl McpServer {
         F: Fn(Value) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<McpToolResult>> + Send + 'static,
     {
+        self.tool_with_options(
+            name,
+            description,
+            input_schema,
+            McpToolOptions::default(),
+            handler,
+        )
+    }
+
+    /// Registers a tool with optional MCP annotations, search hints, output schema,
+    /// and per-tool permission policy.
+    pub fn tool_with_options<F, Fut>(
+        mut self,
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        options: McpToolOptions,
+        handler: F,
+    ) -> Result<Self>
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<McpToolResult>> + Send + 'static,
+    {
         let name = name.into();
-        if !(1..=128).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
-        {
-            return Err(Error::InvalidOption("invalid MCP tool name"));
-        }
+        validate_tool_name(&name)?;
         if self.tool_index.contains_key(&name) {
             return Err(Error::InvalidOption("duplicate MCP tool name"));
         }
         let validator = crate::compile_schema(&input_schema)?;
+        let (output_schema, output_validator) = match options.output_schema {
+            Some(schema) => {
+                let compiled = crate::compile_schema(&schema)?;
+                (Some(schema), Some(compiled))
+            }
+            None => (None, None),
+        };
+        if let Some(hint) = &options.search_hint
+            && hint.trim().is_empty()
+        {
+            return Err(Error::InvalidOption("MCP search_hint cannot be empty"));
+        }
+        if options.max_result_size_chars == Some(0) {
+            return Err(Error::InvalidOption(
+                "MCP max_result_size_chars must be positive",
+            ));
+        }
+        let policy_entry = match options.permission_policy {
+            Some(policy) => {
+                let entry = McpServerToolPolicy::new(name.clone()).with_permission_policy(policy);
+                entry.validate(true)?;
+                Some(entry)
+            }
+            None => None,
+        };
+        let mut meta = options.meta;
+        if let Some(hint) = options.search_hint {
+            meta.insert("anthropic/searchHint".into(), Value::String(hint));
+        }
+        if let Some(always_load) = options.always_load {
+            meta.insert("anthropic/alwaysLoad".into(), Value::Bool(always_load));
+        }
+        if let Some(max_chars) = options.max_result_size_chars {
+            meta.insert("anthropic/maxResultSizeChars".into(), json!(max_chars));
+        }
+        let annotations = options.annotations.filter(|ann| !ann.is_empty());
+
         let index = self.tools.len();
         self.tool_index.insert(name.clone(), index);
         self.tools.push(Arc::new(RegisteredTool {
@@ -200,8 +691,15 @@ impl McpServer {
             description: description.into(),
             input_schema,
             validator,
+            output_schema,
+            output_validator,
+            annotations,
+            meta,
             handler: Arc::new(move |args| Box::pin(handler(args))),
         }));
+        if let Some(entry) = policy_entry {
+            self.upsert_tool_policy(entry);
+        }
         Ok(self)
     }
 
@@ -286,19 +784,20 @@ impl McpServer {
             DEFAULT_PROTOCOL_VERSION
         };
 
-        jsonrpc_result(
-            id,
-            json!({
-                "protocolVersion": negotiated,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": self.name,
-                    "version": self.version,
-                }
-            }),
-        )
+        let mut result = json!({
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": {
+                "name": self.name,
+                "version": self.version,
+            }
+        });
+        if let Some(instructions) = &self.instructions {
+            result["instructions"] = Value::String(instructions.clone());
+        }
+        jsonrpc_result(id, result)
     }
 
     fn handle_tools_list(&self, id: Value, params: Option<Value>) -> Value {
@@ -320,11 +819,30 @@ impl McpServer {
             .tools
             .iter()
             .map(|tool| {
-                json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "inputSchema": tool.input_schema,
-                })
+                let mut entry = Map::new();
+                entry.insert("name".into(), Value::String(tool.name.clone()));
+                entry.insert(
+                    "description".into(),
+                    Value::String(tool.description.clone()),
+                );
+                entry.insert("inputSchema".into(), tool.input_schema.clone());
+                if let Some(output_schema) = &tool.output_schema {
+                    entry.insert("outputSchema".into(), output_schema.clone());
+                }
+                if let Some(annotations) = &tool.annotations {
+                    entry.insert("annotations".into(), json!(annotations));
+                }
+                let mut meta = Map::new();
+                if self.always_load {
+                    meta.insert("anthropic/alwaysLoad".into(), Value::Bool(true));
+                }
+                for (key, value) in &tool.meta {
+                    meta.insert(key.clone(), value.clone());
+                }
+                if !meta.is_empty() {
+                    entry.insert("_meta".into(), Value::Object(meta));
+                }
+                Value::Object(entry)
             })
             .collect();
 
@@ -367,10 +885,42 @@ impl McpServer {
             ))
         };
         match output {
-            Ok(result) => match serde_json::to_value(result) {
-                Ok(payload) => jsonrpc_result(id, payload),
-                Err(_) => jsonrpc_error(id, INTERNAL_ERROR, "failed to serialize tool result"),
-            },
+            Ok(result) => {
+                if let Some(structured) = &result.structured_content
+                    && !structured.is_object()
+                {
+                    return jsonrpc_error(
+                        id,
+                        INTERNAL_ERROR,
+                        "tool structuredContent must be a JSON object",
+                    );
+                }
+                if !result.is_error
+                    && let Some(output_validator) = &tool.output_validator
+                {
+                    match &result.structured_content {
+                        Some(structured) if output_validator.is_valid(structured) => {}
+                        Some(_) => {
+                            return jsonrpc_error(
+                                id,
+                                INTERNAL_ERROR,
+                                "tool structuredContent failed output schema validation",
+                            );
+                        }
+                        None => {
+                            return jsonrpc_error(
+                                id,
+                                INTERNAL_ERROR,
+                                "tool with outputSchema must return structuredContent",
+                            );
+                        }
+                    }
+                }
+                match serde_json::to_value(result) {
+                    Ok(payload) => jsonrpc_result(id, payload),
+                    Err(_) => jsonrpc_error(id, INTERNAL_ERROR, "failed to serialize tool result"),
+                }
+            }
             // Redact internal SDK errors so private paths or diagnostics never leak over JSON-RPC.
             Err(_) => jsonrpc_error(id, INTERNAL_ERROR, "tool execution failed"),
         }
