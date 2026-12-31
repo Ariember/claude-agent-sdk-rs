@@ -220,7 +220,7 @@ impl Default for ClaudeOptions {
             effort: None,
             thinking: None,
             thinking_display: None,
-            system_prompt: Some(String::new()),
+            system_prompt: None,
             append_system_prompt: None,
             max_turns: None,
             max_budget_usd: None,
@@ -624,18 +624,24 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Use the CLI's full Claude Code preset instead of the minimal SDK default.
+    /// Restore the default full Claude Code preset supplied by the local CLI.
     pub fn claude_code_preset(mut self) -> Self {
         self.0.system_prompt = None;
         self
     }
 
-    /// Replace the system prompt. The SDK default is an empty custom prompt.
+    /// Select the minimal Agent SDK prompt, equivalent to `system_prompt("")`.
+    pub fn minimal_system_prompt(self) -> Self {
+        self.system_prompt("")
+    }
+
+    /// Replace the default Claude Code preset with a custom system prompt.
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.0.system_prompt = Some(prompt.into());
         self
     }
 
+    /// Append instructions to the selected prompt, which defaults to the full preset.
     pub fn append_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.0.append_system_prompt = Some(prompt.into());
         self

@@ -185,8 +185,11 @@ async fn skill_filter_and_minimal_prompt() -> TestResult {
         Reply::Text("ok")
     });
     let verify = async {
-        let full = options.clone().claude_code_preset();
-        for launch in [options, full.clone(), full.skills(["fixture:alpha-probe"])] {
+        for launch in [
+            options.clone().minimal_system_prompt(),
+            options.clone(),
+            options.skills(["fixture:alpha-probe"]),
+        ] {
             let mut stream = query("respond", launch.build()).await?;
             let mut success = false;
             while let Some(item) = stream.next().await {

@@ -69,7 +69,6 @@ async fn initialize_policy_must_be_acknowledged() {
         .settings(json!({"env":{"TEST":"inline-only"}}))
         .managed_settings(json!({"allowManagedHooksOnly":true}))
         .settings_delivery(SettingsDelivery::Initialize)
-        .claude_code_preset()
         .exclude_dynamic_sections(true)
         .system_prompt_snapshot(false)
         .skills(Vec::<String>::new())
@@ -124,6 +123,7 @@ async fn initialize_policy_must_be_acknowledged() {
 async fn hook_errors_and_timeouts_reach_the_cli() {
     let (base, mut rx) = fixture();
     let options = base
+        .minimal_system_prompt()
         .hook_with_policy(
             HookEvent::PreToolUse,
             None,

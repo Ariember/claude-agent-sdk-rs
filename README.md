@@ -207,7 +207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- **默认使用最小系统提示词**，等价于 `system_prompt("")`。要沿用完整 Claude Code 提示词，请显式调用 `claude_code_preset()`，可搭配 `exclude_dynamic_sections(true)`。支持快照的 CLI 可用 `system_prompt_snapshot(false)` 请求每次重新渲染。
+- **默认使用本机 Claude Code 的完整官方预设**。调用 `minimal_system_prompt()` 可切换为官方 Agent SDK 的最小提示词，等价于 `system_prompt("")`。使用 `system_prompt("…")` 自定义提示词，或用 `append_system_prompt("…")` 在当前提示词后追加指令。
+- `claude_code_preset()` 可恢复完整预设。只有完整预设支持 `exclude_dynamic_sections(true)`。支持快照的 CLI 可用 `system_prompt_snapshot(false)` 请求每次重新渲染。
 - `settings(json)` 和 `managed_settings(json)` 默认通过命令行传递，内容可能对本机其他用户可见。涉及敏感配置时请使用 `settings_delivery(SettingsDelivery::Initialize)`，SDK 通过 stdin 传递并要求 CLI 确认。已有设置文件用 `settings_file(path)`，路径相对 CLI 工作目录解析，不能与内联设置或 `sandbox` 同时使用。
 - `skills(["report", "plugin:review"])` 通过初始化请求过滤主会话中的技能，并添加相应的 `Skill(name)` 允许规则。显式空列表过滤全部技能，省略时不筛选。`all_skills()` 允许全部已发现的技能。默认从用户和项目配置发现技能，显式 `setting_sources` 优先。限制内置工具时记得包含 `Skill`。
 - `plugin_dir(path)` 可多次加载可信本地插件目录或 zip。`add_dir(path)` 允许 CLI 访问额外目录。插件可执行代码，请核对来源。

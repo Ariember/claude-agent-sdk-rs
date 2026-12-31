@@ -71,7 +71,7 @@ fn invalid(builder: ClaudeOptionsBuilder) {
 }
 
 #[test]
-fn default_options_use_minimal_prompt_and_omit_checkpoint_env() {
+fn default_options_use_cli_preset_and_omit_checkpoint_env() {
     for options in [ClaudeOptions::default(), ClaudeOptions::builder().build()] {
         options.validate().unwrap();
         assert_eq!(
@@ -83,11 +83,29 @@ fn default_options_use_minimal_prompt_and_omit_checkpoint_env() {
                 "--output-format",
                 "stream-json",
                 "--verbose",
-                "--system-prompt=",
             ]
         );
         assert!(options.env_override(FILE_CHECKPOINTING_ENV).is_none());
     }
+}
+
+#[test]
+fn prompt_selection_preserves_appended_instructions() {
+    let base = ClaudeOptions::builder().append_system_prompt("extra");
+    let full = checked(base.clone()).args();
+    assert!(full.contains(&"--append-system-prompt=extra".into()));
+    assert!(!full.iter().any(|arg| arg.starts_with("--system-prompt")));
+
+    let minimal = base.clone().minimal_system_prompt();
+    let args = checked(minimal.clone()).args();
+    assert_eq!(args, checked(base.clone().system_prompt("")).args());
+    assert!(args.contains(&"--system-prompt=".into()));
+    assert!(args.contains(&"--append-system-prompt=extra".into()));
+    assert_eq!(checked(minimal.clone().claude_code_preset()).args(), full);
+    assert_eq!(
+        checked(minimal.system_prompt("custom")).args(),
+        checked(base.system_prompt("custom")).args()
+    );
 }
 
 #[test]

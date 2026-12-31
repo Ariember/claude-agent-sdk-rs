@@ -219,5 +219,12 @@ fn settings_paths_remain_paths_and_cannot_hide_inline_policy() {
     invalid(builder.settings(json!({})));
     invalid(ClaudeOptions::builder().settings_file("  {}"));
     invalid(ClaudeOptions::builder().managed_settings(json!([])));
-    invalid(ClaudeOptions::builder().exclude_dynamic_sections(true));
+}
+
+#[test]
+fn dynamic_sections_require_the_claude_code_preset() {
+    let preset = ClaudeOptions::builder().exclude_dynamic_sections(true);
+    preset.clone().build().validate().unwrap();
+    invalid(preset.clone().minimal_system_prompt());
+    invalid(preset.system_prompt("custom"));
 }
