@@ -1,6 +1,9 @@
 //! Additional controls for a live CLI session.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+mod context;
+pub use context::*;
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -33,6 +36,12 @@ pub enum McpServerConfig {
     /// Retain an in-process server registered earlier, including a raw handler.
     /// Re-sends any per-tool permission policies currently registered for it.
     ExistingSdk,
+    /// CLI-side options for stdio, HTTP and SSE tools.
+    ExternalOptions {
+        server: Box<McpServerConfig>,
+        timeout: Option<Duration>,
+        always_load: Option<bool>,
+    },
     /// Apply or replace per-tool permission policies on an `Http`, `Sse`, `Sdk`,
     /// or `ExistingSdk` server configuration.
     WithToolPolicies {
@@ -42,6 +51,25 @@ pub enum McpServerConfig {
 }
 
 impl McpServerConfig {
+    /// Set an external server's per-call wall time. The CLI ignores values
+    /// below one second, so reject those instead of silently losing the limit.
+    pub fn with_timeout(self, timeout: Duration) -> Self {
+        Self::ExternalOptions {
+            server: Box::new(self),
+            timeout: Some(timeout),
+            always_load: None,
+        }
+    }
+
+    /// Include tools in the initial prompt (true) or defer them to tool search (false).
+    pub fn with_always_load(self, enabled: bool) -> Self {
+        Self::ExternalOptions {
+            server: Box::new(self),
+            timeout: None,
+            always_load: Some(enabled),
+        }
+    }
+
     /// Attaches or replaces per-tool permission policies on an `Http`, `Sse`,
     /// `Sdk`, or `ExistingSdk` server configuration.
     ///
@@ -61,7 +89,9 @@ impl McpServerConfig {
     pub(crate) fn is_sdk(&self) -> bool {
         match self {
             Self::Sdk(_) | Self::ExistingSdk => true,
-            Self::WithToolPolicies { server, .. } => server.is_sdk(),
+            Self::WithToolPolicies { server, .. } | Self::ExternalOptions { server, .. } => {
+                server.is_sdk()
+            }
             Self::Stdio { .. } | Self::Http { .. } | Self::Sse { .. } => false,
         }
     }
@@ -78,6 +108,33 @@ impl McpServerConfig {
     ) -> Result<Value> {
         if name.trim().is_empty() {
             return Err(Error::InvalidOption("MCP server name cannot be empty"));
+        }
+        if let Self::ExternalOptions {
+            server,
+            timeout,
+            always_load,
+        } = self
+        {
+            if server.is_sdk() {
+                return Err(Error::InvalidOption(
+                    "external MCP options require stdio, HTTP or SSE",
+                ));
+            }
+            let mut config = server.prepare_with_policies(name, handlers, policy_override)?;
+            if let Some(limit) = timeout {
+                if !(1000..=i32::MAX as u128).contains(&limit.as_millis())
+                    || !limit.subsec_nanos().is_multiple_of(1_000_000)
+                {
+                    return Err(Error::InvalidOption(
+                        "MCP timeout must be 1000..=2147483647 whole milliseconds",
+                    ));
+                }
+                config["timeout"] = Value::from(limit.as_millis() as u64);
+            }
+            if let Some(always) = always_load {
+                config["alwaysLoad"] = Value::Bool(always);
+            }
+            return Ok(config);
         }
         if let Self::WithToolPolicies { server, tools } = self {
             return server.prepare_with_policies(
@@ -182,7 +239,9 @@ impl McpServerConfig {
                 }
                 config
             }
-            Self::WithToolPolicies { .. } => unreachable!("handled above"),
+            Self::WithToolPolicies { .. } | Self::ExternalOptions { .. } => {
+                unreachable!("handled above")
+            }
         };
         Ok(config)
     }
@@ -402,9 +461,36 @@ impl ClaudeClient {
     /// Override the thinking token budget for later turns. None restores the
     /// initial CLI setting and zero disables thinking on supporting models.
     pub async fn set_max_thinking_tokens(&self, max_thinking_tokens: Option<u32>) -> Result<()> {
+        self.update_thinking(Some(max_thinking_tokens), None).await
+    }
+
+    /// Change only the display override. None restores the CLI default.
+    pub async fn set_thinking_display(
+        &self,
+        display: Option<crate::ThinkingDisplay>,
+    ) -> Result<()> {
+        self.update_thinking(None, Some(display)).await
+    }
+
+    /// Send both overrides. The CLI can apply the budget even if it rejects
+    /// the display mode. A null override restores that setting's default.
+    pub async fn set_max_thinking_tokens_with_display(
+        &self,
+        tokens: Option<u32>,
+        display: Option<crate::ThinkingDisplay>,
+    ) -> Result<()> {
+        self.update_thinking(Some(tokens), Some(display)).await
+    }
+
+    async fn update_thinking(
+        &self,
+        max_thinking_tokens: Option<Option<u32>>,
+        thinking_display: Option<Option<crate::ThinkingDisplay>>,
+    ) -> Result<()> {
         self.control()
             .request(Request::SetMaxThinkingTokens {
                 max_thinking_tokens,
+                thinking_display,
             })
             .await?;
         Ok(())

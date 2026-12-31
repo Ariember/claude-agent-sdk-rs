@@ -6,6 +6,17 @@ const BG_WAIT_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
 const DEFAULT_BG_WAIT_MS: u64 = 600_000;
 const MAX_BG_WAIT_MS: u64 = i32::MAX as u64;
 
+/// Delivery of external servers supplied with [`ClaudeOptionsBuilder::external_mcp_server`].
+/// Explicit configuration files and in-process servers use their usual paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpServersDelivery {
+    /// Keep a private temporary configuration file for the local CLI's lifetime.
+    #[default]
+    File,
+    /// Send over stdin and require the CLI to acknowledge the configuration.
+    Initialize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     FirstResult,
@@ -19,6 +30,7 @@ pub(super) struct Launch {
     resume_at: Option<String>,
     drops_turn: Option<String>,
     servers: BTreeMap<String, McpServerConfig>,
+    delivery: McpServersDelivery,
     files: Vec<PathBuf>,
     pub(super) extra: Vec<String>,
 }
@@ -78,6 +90,11 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    pub fn mcp_servers_delivery(mut self, delivery: McpServersDelivery) -> Self {
+        self.0.launch.delivery = delivery;
+        self
+    }
+
     /// Load a trusted CLI MCP configuration file. Paths are relative to the CLI cwd.
     pub fn mcp_config_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.0.launch.files.push(path.into());
@@ -133,7 +150,9 @@ impl ClaudeOptions {
     // These options are materialized into connection-scoped files at startup.
     pub(crate) fn has_temporary_launch_files(&self) -> bool {
         self.session_store.is_some()
-            || (self.custom_transport.is_none() && !self.launch.servers.is_empty())
+            || (self.custom_transport.is_none()
+                && !self.launch.servers.is_empty()
+                && !self.initialize_mcp())
     }
 
     pub(crate) fn resume_after_disconnect(mut self, observed: Option<&str>) -> Result<Self> {
@@ -288,7 +307,11 @@ impl ClaudeOptions {
         Ok(())
     }
 
-    fn external_servers(&self) -> Result<serde_json::Map<String, Value>> {
+    pub(super) fn initialize_mcp(&self) -> bool {
+        self.launch.delivery == McpServersDelivery::Initialize && !self.launch.servers.is_empty()
+    }
+
+    pub(super) fn external_servers(&self) -> Result<serde_json::Map<String, Value>> {
         let mut handlers = self.handlers.clone();
         self.launch
             .servers
@@ -305,7 +328,10 @@ impl ClaudeOptions {
     // Keep credentials in external MCP headers and env out of the process list.
     // Retain the file for lazy CLI connection/reconnection as well as startup.
     pub(crate) fn prepare_mcp(&mut self) -> Result<Option<tempfile::NamedTempFile>> {
-        if self.launch.servers.is_empty() || self.custom_transport.is_some() {
+        if self.launch.servers.is_empty()
+            || self.custom_transport.is_some()
+            || self.initialize_mcp()
+        {
             return Ok(None);
         }
         let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
@@ -330,7 +356,11 @@ impl ClaudeOptions {
             }
         }
         args.extend_from_slice(&self.launch.extra);
-        let mut servers = self.external_servers().expect("validated MCP servers");
+        let mut servers = if self.initialize_mcp() {
+            serde_json::Map::new()
+        } else {
+            self.external_servers().expect("validated MCP servers")
+        };
         for name in self.handlers.servers.keys() {
             servers.insert(name.clone(), json!({"type":"sdk", "name":name}));
         }

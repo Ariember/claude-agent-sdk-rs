@@ -2,9 +2,10 @@
 //!
 //! Claude Code persists sessions as append-only JSONL transcripts under
 //! `<config_dir>/projects/<sanitized-cwd>/<session-id>.jsonl`. This module
-//! reads, queries, renames, tags, forks, and deletes those local transcripts
+//! reads, queries, renames, tags, archives, forks, and deletes those local transcripts
 //! using synchronous standard-library filesystem APIs without spawning the CLI.
 
+mod archive;
 mod external;
 mod import;
 mod mirror;
@@ -15,6 +16,8 @@ pub use mirror::{
     SessionMirrorError, SessionMirrorFlushMode, SessionMirrorMode, SessionMirrorOptions,
 };
 
+#[cfg(test)]
+mod management_tests;
 #[cfg(test)]
 mod tests;
 mod transcript;
@@ -31,6 +34,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::{Error, Result};
@@ -58,6 +62,12 @@ pub struct SessionQuery {
     /// When `directory` is inside a git repository, include sessions from all
     /// git worktrees of that repository. Defaults to `true` (local store only).
     pub include_worktrees: bool,
+    /// Include SDK, daemon and nested terminal sessions in local listings.
+    /// Defaults to `true`. External stores ignore this filter.
+    pub include_programmatic: bool,
+    /// Show system notices and compaction boundaries in conversation history.
+    /// Defaults to `false`. Pagination applies after this filter.
+    pub include_system_messages: bool,
 }
 
 impl Default for SessionQuery {
@@ -67,6 +77,8 @@ impl Default for SessionQuery {
             limit: None,
             offset: 0,
             include_worktrees: true,
+            include_programmatic: true,
+            include_system_messages: false,
         }
     }
 }
@@ -89,6 +101,16 @@ impl SessionQuery {
 
     pub fn include_worktrees(mut self, include: bool) -> Self {
         self.include_worktrees = include;
+        self
+    }
+
+    pub fn include_programmatic(mut self, include: bool) -> Self {
+        self.include_programmatic = include;
+        self
+    }
+
+    pub fn include_system_messages(mut self, include: bool) -> Self {
+        self.include_system_messages = include;
         self
     }
 }
@@ -153,6 +175,10 @@ pub struct SessionInfo {
     /// Creation timestamp in milliseconds since the Unix epoch, parsed from the first entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    /// Local archive mark. A new prompt after archiving makes this `Some(false)`.
+    /// Absent for unmarked sessions and external stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 /// Role of a visible conversation message returned by [`SessionStore::get_session_messages`].
@@ -161,12 +187,13 @@ pub struct SessionInfo {
 pub enum SessionMessageKind {
     User,
     Assistant,
+    System,
 }
 
 /// A visible conversation message reconstructed along the active `parentUuid` chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionMessage {
-    /// Message type (`"user"` or `"assistant"`).
+    /// Message type (`"user"`, `"assistant"` or `"system"`).
     #[serde(rename = "type")]
     pub kind: SessionMessageKind,
     /// Message UUID in the transcript.
@@ -185,7 +212,8 @@ pub struct SessionMessage {
     /// Spawning subagent ID for nested subagent messages, if present in metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<String>,
-    /// Raw Anthropic API message object (`{ "role": ..., "content": ... }`).
+    /// Raw message object. System rows without a nested message retain the
+    /// whole transcript entry, including subtype and compaction metadata.
     pub message: Value,
 }
 
@@ -252,12 +280,17 @@ impl SessionStore {
             .map(|dir| resolve_directory_scopes(dir, options.include_worktrees))
             .transpose()?;
         for file in self.files_in_scopes(scopes.as_deref(), None, Lookup::Session)? {
-            let Some(info) = file.info else { continue };
+            if !options.include_programmatic && file.local.programmatic() {
+                continue;
+            }
+            let Some(info) = file.local_info(self)? else {
+                continue;
+            };
             if by_id
-                .get(&file.id)
+                .get(&info.session_id)
                 .is_none_or(|old| old.last_modified < info.last_modified)
             {
-                by_id.insert(file.id, info);
+                by_id.insert(info.session_id.clone(), info);
             }
         }
         let mut sessions: Vec<_> = by_id.into_values().collect();
@@ -275,9 +308,10 @@ impl SessionStore {
         session_id: &str,
         directory: Option<&Path>,
     ) -> Result<Option<SessionInfo>> {
-        Ok(self
-            .find_in_scope(session_id, directory, true)?
-            .and_then(|file| file.info))
+        match self.find_in_scope(session_id, directory, true)? {
+            Some(file) => file.local_info(self),
+            None => Ok(None),
+        }
     }
 
     /// Reconstruct the current conversation in chronological order, including
@@ -296,7 +330,13 @@ impl SessionStore {
             .ok_or_else(session_not_found)?;
         let chain = transcript::chain(&file.path, None, transcript::ChainMode::Main)?;
         Ok(options.page(chain.into_iter().filter_map(|entry| {
-            transcript::message(entry, &file.id, transcript::ChainMode::Main, None)
+            transcript::message(
+                entry,
+                &file.id,
+                transcript::ChainMode::Main,
+                None,
+                options.include_system_messages,
+            )
         })))
     }
 
@@ -363,6 +403,7 @@ impl SessionStore {
                 &file.id,
                 transcript::ChainMode::Subagent,
                 Some(&parent),
+                options.include_system_messages,
             )
         })))
     }
@@ -545,7 +586,7 @@ impl SessionStore {
         Ok(sibling_files.pop())
     }
 
-    fn subagents_dir(&self, file: &TranscriptFile) -> Result<Option<PathBuf>> {
+    fn session_dir(&self, file: &TranscriptFile) -> Result<Option<PathBuf>> {
         let project = file.verify(self)?;
         let sibling = file.path.with_extension("");
         if !ensure_real_dir(&sibling)? {
@@ -558,7 +599,14 @@ impl SessionStore {
         {
             return Err(symlink_or_invalid_error());
         }
-        let subagents = sibling.join("subagents");
+        Ok(Some(canonical_sibling))
+    }
+
+    fn subagents_dir(&self, file: &TranscriptFile) -> Result<Option<PathBuf>> {
+        let Some(canonical_sibling) = self.session_dir(file)? else {
+            return Ok(None);
+        };
+        let subagents = canonical_sibling.join("subagents");
         if !ensure_real_dir(&subagents)? {
             return Ok(None);
         }
@@ -602,7 +650,7 @@ impl SessionStore {
                     continue;
                 }
                 let canonical = uuid.to_string();
-                let transcript::ExtractedMetadata { info, cwd } =
+                let (transcript::ExtractedMetadata { info, cwd }, local) =
                     transcript::info(&path, &meta, &canonical)?;
                 // Sanitization maps different paths (e.g. a-b and a_b) to
                 // the same directory. Raw imports can lack a display summary
@@ -625,6 +673,7 @@ impl SessionStore {
                     id: canonical,
                     path,
                     info,
+                    local,
                 });
             }
         }
@@ -717,6 +766,7 @@ struct TranscriptFile {
     id: String,
     path: PathBuf,
     info: Option<SessionInfo>,
+    local: transcript::LocalMetadata,
 }
 
 impl TranscriptFile {
@@ -963,20 +1013,34 @@ fn read_subagent_sidecar(
 ) -> Result<Option<Value>> {
     let expected_name = format!("agent-{agent_id}.meta.json");
     let sidecar = transcript_path.with_file_name(&expected_name);
-    let file = match open_verified_file(&sidecar, canonical_parent, &expected_name) {
+    read_sidecar(
+        &sidecar,
+        canonical_parent,
+        &expected_name,
+        MAX_SIDECAR_BYTES,
+    )
+}
+
+fn read_sidecar(
+    path: &Path,
+    canonical_parent: &Path,
+    expected_name: &str,
+    limit: u64,
+) -> Result<Option<Value>> {
+    let file = match open_verified_file(path, canonical_parent, expected_name) {
         Ok(file) => file,
         Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
             return Ok(None);
         }
         Err(err) => return Err(err),
     };
-    if file.metadata()?.len() > MAX_SIDECAR_BYTES {
-        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    if file.metadata()?.len() > limit {
+        return Err(Error::Protocol("session metadata sidecar exceeds limit"));
     }
     let mut buf = Vec::new();
-    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_SIDECAR_BYTES {
-        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(Error::Protocol("session metadata sidecar exceeds limit"));
     }
     Ok(Some(serde_json::from_slice(&buf)?))
 }
@@ -1262,9 +1326,12 @@ fn paths_match(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         let a_norm = a.replace('/', "\\");
         let b_norm = b.replace('/', "\\");
-        a_norm.eq_ignore_ascii_case(&b_norm)
+        a_norm
+            .nfc()
+            .map(|ch| ch.to_ascii_lowercase())
+            .eq(b_norm.nfc().map(|ch| ch.to_ascii_lowercase()))
     } else {
-        a == b
+        a.nfc().eq(b.nfc())
     }
 }
 
@@ -1281,14 +1348,17 @@ fn sanitize_raw(path: &str) -> String {
 }
 
 fn sanitize_path_str(path: &str) -> String {
-    let sanitized = sanitize_raw(path);
+    // Normalize before both sanitization and the long-key hash. Keep the
+    // original filesystem path for operations such as worktree discovery.
+    let path: String = path.nfc().collect();
+    let sanitized = sanitize_raw(&path);
     if sanitized.len() <= MAX_SANITIZED_LENGTH {
         sanitized
     } else {
         format!(
             "{}-{}",
             &sanitized[..MAX_SANITIZED_LENGTH],
-            simple_hash(path)
+            simple_hash(&path)
         )
     }
 }

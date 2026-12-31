@@ -127,7 +127,10 @@ pub(crate) enum Request<'a> {
         mtime: u64,
     },
     SetMaxThinkingTokens {
-        max_thinking_tokens: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_thinking_tokens: Option<Option<u32>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thinking_display: Option<Option<crate::ThinkingDisplay>>,
     },
 }
 
@@ -183,15 +186,16 @@ enum ReplyBody {
 
 // Validate initialization before dispatching any replayed callbacks.
 struct InitializeChecks {
-    hooks: bool,
+    require_hooks: bool,
     block_on_failure: bool,
     settings: bool,
     managed_settings: bool,
+    mcp_servers: bool,
 }
 
 impl InitializeChecks {
     fn check(&self, info: &Value) -> Result<()> {
-        if self.hooks && info["hooks_applied"] == false {
+        if self.require_hooks && info["hooks_applied"] == false {
             return Err(Error::Protocol("CLI did not register the requested hooks"));
         }
         if self.block_on_failure && info["hook_on_failure_supported"] != true {
@@ -203,6 +207,11 @@ impl InitializeChecks {
             || (self.managed_settings && info["managed_settings_applied"] != true)
         {
             return Err(Error::Protocol("CLI did not confirm initialize settings"));
+        }
+        if self.mcp_servers && info["mcp_servers_applied"] != true {
+            return Err(Error::Protocol(
+                "CLI did not confirm initialize MCP servers",
+            ));
         }
         Ok(())
     }
@@ -556,6 +565,87 @@ impl Delivery {
     }
 }
 
+struct ActiveCallback {
+    task: AbortHandle,
+    replay_kind: Option<&'static str>,
+    mcp: Option<ActiveMcpRequest>,
+}
+
+struct ActiveMcpRequest {
+    server: String,
+    id: Value,
+    cancel: watch::Sender<()>,
+}
+
+enum Dispatch {
+    Ordinary,
+    McpRequest(Value, watch::Receiver<()>),
+    DuplicateMcpRequest(Value),
+}
+
+impl Dispatch {
+    // Register in wire order, before spawning. A cancellation or duplicate
+    // may arrive before the original callback is polled even once.
+    fn prepare(
+        request: &Value,
+        active: &HashMap<String, ActiveCallback>,
+    ) -> (Self, Option<ActiveMcpRequest>) {
+        let message = &request["message"];
+        let (Some(server), Some(method)) =
+            (request["server_name"].as_str(), message["method"].as_str())
+        else {
+            return (Self::Ordinary, None);
+        };
+        if request["subtype"] != "mcp_message" || message["jsonrpc"] != "2.0" || method.is_empty() {
+            return (Self::Ordinary, None);
+        }
+        // The receiver closes when the callback completes. Its outer job may
+        // still be flushing the response or awaiting JoinSet cleanup.
+        let find = |id: &Value| {
+            active
+                .values()
+                .filter_map(|job| job.mcp.as_ref())
+                .find(|call| call.server == server && call.id == *id && !call.cancel.is_closed())
+        };
+        let Some(id) = message.get("id") else {
+            if method == "notifications/cancelled"
+                && let Some(call) = find(&message["params"]["requestId"])
+            {
+                call.cancel.send_replace(());
+            }
+            // Raw servers still receive notifications and the outer control
+            // request still requires its own acknowledgement.
+            return (Self::Ordinary, None);
+        };
+        if !crate::mcp::valid_request_id(id) {
+            return (Self::Ordinary, None);
+        }
+        if find(id).is_some() {
+            return (Self::DuplicateMcpRequest(id.clone()), None);
+        }
+        let (cancel, rx) = watch::channel(());
+        let call = ActiveMcpRequest {
+            server: server.to_owned(),
+            id: id.clone(),
+            cancel,
+        };
+        (Self::McpRequest(id.clone(), rx), Some(call))
+    }
+
+    async fn run(self, handlers: &Handlers, request: Value) -> CallbackResult {
+        let error = match self {
+            Self::Ordinary => return answer(handlers, request).await,
+            Self::DuplicateMcpRequest(id) => crate::mcp::duplicate_request(id),
+            Self::McpRequest(id, mut cancel) => tokio::select! {
+                biased;
+                Ok(()) = cancel.changed() => crate::mcp::cancelled_request(id),
+                reply = answer(handlers, request) => return reply,
+            },
+        };
+        Ok(json!({"mcp_response":error}))
+    }
+}
+
 struct Router {
     tasks: TaskTracker,
     callbacks_active: watch::Sender<bool>,
@@ -572,7 +662,7 @@ impl Router {
         // Callbacks can wait on other SDK requests, including interrupt. The
         // stdout reader must never await a callback or a blocked stdin write.
         let mut jobs = JoinSet::<(String, Result<()>)>::new();
-        let mut active = HashMap::<String, (AbortHandle, Option<&str>)>::new();
+        let mut active = HashMap::<String, ActiveCallback>::new();
         let mut replay = Vec::<Value>::new().into_iter();
         loop {
             let mut frame = if let Some(request) = replay.next() {
@@ -610,7 +700,7 @@ impl Router {
                             Ok((job_id, (id, result))) => {
                                 // A cancelled request may already have been
                                 // redelivered with the same control ID.
-                                if active.get(&id).is_some_and(|(job, _)| job.id() == job_id) {
+                                if active.get(&id).is_some_and(|job| job.task.id() == job_id) {
                                     active.remove(&id);
                                     if active.is_empty() {
                                         self.callbacks_active.send_replace(false);
@@ -630,8 +720,8 @@ impl Router {
                     replay = dispatch_reply(&self.pending, frame["response"].take())?.into_iter();
                 }
                 Some("control_cancel_request") => {
-                    if let Some((job, _)) = active.remove(request_id(&frame)?) {
-                        job.abort();
+                    if let Some(job) = active.remove(request_id(&frame)?) {
+                        job.task.abort();
                         if active.is_empty() {
                             self.callbacks_active.send_replace(false);
                         }
@@ -643,8 +733,8 @@ impl Router {
                     let replay_kind = PENDING_REQUESTS
                         .iter()
                         .find_map(|&(_, kind)| (request["subtype"] == kind).then_some(kind));
-                    if let Some((_, running)) = active.get(&id) {
-                        if replay_kind.is_some() && *running == replay_kind {
+                    if let Some(running) = active.get(&id) {
+                        if replay_kind.is_some() && running.replay_kind == replay_kind {
                             continue;
                         }
                         return Err(Error::Protocol("duplicate control request_id"));
@@ -671,8 +761,9 @@ impl Router {
                     if active.is_empty() {
                         self.callbacks_active.send_replace(true);
                     }
+                    let (dispatch, mcp) = Dispatch::prepare(&request, &active);
                     let task = jobs.spawn(async move {
-                        let decision = AssertUnwindSafe(answer(&handlers, request))
+                        let decision = AssertUnwindSafe(dispatch.run(&handlers, request))
                             .catch_unwind()
                             .await
                             .unwrap_or(Err("SDK callback panicked"));
@@ -681,7 +772,14 @@ impl Router {
                             deadline("callback response", timeout, writer.send(&reply)).await;
                         (id, sent)
                     });
-                    active.insert(key, (task, replay_kind));
+                    active.insert(
+                        key,
+                        ActiveCallback {
+                            task,
+                            replay_kind,
+                            mcp,
+                        },
+                    );
                 }
                 Some("transcript_mirror") if self.mirror.is_some() => {
                     let errors = self
@@ -839,14 +937,18 @@ impl Control {
             hooks: hook_config(&handlers),
             fields: &self.initialize_fields,
         };
+        let block_on_failure = handlers
+            .hooks
+            .iter()
+            .any(|h| h.on_failure == Some(crate::HookFailure::Block));
         let checks = InitializeChecks {
-            hooks: !handlers.hooks.is_empty(),
-            block_on_failure: handlers
-                .hooks
-                .iter()
-                .any(|h| h.on_failure == Some(crate::HookFailure::Block)),
+            // A remote peer can ignore re-sent hooks but still replay approvals.
+            // Never relax a host's explicit fail-closed policy.
+            require_hooks: (first && !handlers.hooks.is_empty()) || block_on_failure,
+            block_on_failure,
             settings: first && self.initialize_fields.contains_key("settings"),
             managed_settings: first && self.initialize_fields.contains_key("managedSettings"),
+            mcp_servers: first && self.initialize_fields.contains_key("mcpServers"),
         };
         self.request_with_timeout(request, self.initialize_timeout, Some(checks))
             .await

@@ -22,7 +22,7 @@ async fn write_json(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, 
     writer.flush().await.unwrap();
 }
 
-fn script_transport(
+pub(super) fn script_transport(
     steps: Vec<(Value, Value, bool)>,
 ) -> (CustomTransport, tokio::task::JoinHandle<()>) {
     let (sdk_side, peer_side) = tokio::io::duplex(64 * 1024);
@@ -62,6 +62,50 @@ fn script_transport(
         Ok(tokio::io::split(stream))
     });
     (transport, task)
+}
+
+#[tokio::test]
+async fn display_only_budget_only_and_combined_updates_preserve_missing_and_null() {
+    let (transport, peer) = script_transport(vec![
+        (
+            json!({"subtype":"set_max_thinking_tokens","thinking_display":"highlights"}),
+            json!("not available"),
+            true,
+        ),
+        (
+            json!({"subtype":"set_max_thinking_tokens","thinking_display":null}),
+            json!({}),
+            false,
+        ),
+        (
+            json!({"subtype":"set_max_thinking_tokens","max_thinking_tokens":null}),
+            json!({}),
+            false,
+        ),
+        (
+            json!({"subtype":"set_max_thinking_tokens","max_thinking_tokens":2048,"thinking_display":"omitted"}),
+            json!({}),
+            false,
+        ),
+    ]);
+    let client =
+        ClaudeClient::connect(ClaudeOptions::builder().custom_transport(transport).build())
+            .await
+            .unwrap();
+    assert!(
+        client
+            .set_thinking_display(Some(crate::ThinkingDisplay::Highlights))
+            .await
+            .is_err()
+    );
+    client.set_thinking_display(None).await.unwrap();
+    client.set_max_thinking_tokens(None).await.unwrap();
+    client
+        .set_max_thinking_tokens_with_display(Some(2048), Some(crate::ThinkingDisplay::Omitted))
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    peer.await.unwrap();
 }
 
 #[tokio::test]

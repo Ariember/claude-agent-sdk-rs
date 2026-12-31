@@ -8,8 +8,8 @@ use std::{
 
 use claude_agent_sdk::{
     ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, CustomTransport, ElicitationResult, Error,
-    HookEvent, HookFailure, McpServer, McpServerConfig, PermissionDecision, SettingsDelivery,
-    UserDialogResult,
+    HookEvent, HookFailure, HookOutput, McpServer, McpServerConfig, McpServersDelivery,
+    McpToolResult, PermissionDecision, SettingsDelivery, UserDialogResult,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -37,6 +37,23 @@ impl Peer {
         }}))
         .await;
     }
+
+    async fn mcp(&mut self, outer: &str, server: &str, message: Value) {
+        self.write(json!({"type":"control_request","request_id":outer,
+            "request":{"subtype":"mcp_message","server_name":server,"message":message}
+        }))
+        .await;
+    }
+
+    async fn mcp_reply(&mut self) -> (String, Value) {
+        let mut frame = self.read().await;
+        let reply = &mut frame["response"];
+        assert_eq!(reply["subtype"], "success");
+        (
+            reply["request_id"].as_str().unwrap().to_owned(),
+            reply["response"]["mcp_response"].take(),
+        )
+    }
 }
 
 fn fixture() -> (
@@ -55,6 +72,170 @@ fn fixture() -> (
             .request_timeout(Duration::from_secs(3)),
         rx,
     )
+}
+
+#[tokio::test]
+async fn external_servers_in_initialize_require_a_launch_receipt() {
+    let (base, mut rx) = fixture();
+    let options = base
+        .external_mcp_server(
+            "remote",
+            McpServerConfig::Http {
+                url: "https://example.invalid/mcp".into(),
+                headers: [("X-Test".into(), "inline-only".into())].into(),
+            },
+        )
+        .mcp_servers_delivery(McpServersDelivery::Initialize)
+        .build();
+    for receipt in [
+        json!({}),
+        json!({"mcp_servers_applied":false}),
+        json!({"mcp_servers_applied":true}),
+    ] {
+        let connect = tokio::spawn(ClaudeClient::connect(options.clone()));
+        let (args, mut peer) = rx.recv().await.unwrap();
+        assert!(args.contains(&"--await-initialize".into()));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("inline-only") || arg.starts_with("--mcp-config"))
+        );
+        let frame = peer.read().await;
+        assert_eq!(
+            frame["request"]["mcpServers"]["remote"]["headers"]["X-Test"],
+            "inline-only"
+        );
+        peer.ok(&frame, receipt.clone()).await;
+        let connected = connect.await.unwrap();
+        if receipt["mcp_servers_applied"] == true {
+            let client = connected.unwrap();
+            let remote = async {
+                let next = peer.read().await;
+                assert_eq!(
+                    next["request"]["mcpServers"],
+                    frame["request"]["mcpServers"]
+                );
+                peer.ok(&next, json!({"mcp_servers_applied":false})).await;
+            };
+            let (refreshed, ()) = tokio::join!(client.reinitialize(), remote);
+            assert_eq!(refreshed.unwrap()["mcp_servers_applied"], false);
+        } else {
+            assert!(matches!(connected, Err(Error::Protocol(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn inner_mcp_ids_are_scoped_to_the_server_and_connection() {
+    let (mut base, mut rx) = fixture();
+    let (started, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    for name in ["demo", "other"] {
+        let started = started.clone();
+        let server = McpServer::new(name, "1")
+            .unwrap()
+            .tool(
+                "wait",
+                "Wait for a test signal",
+                json!({"type":"object"}),
+                move |_| {
+                    let started = started.clone();
+                    async move {
+                        let (release, ready) = tokio::sync::oneshot::channel();
+                        started.send(release).unwrap();
+                        ready.await.unwrap();
+                        Ok(McpToolResult::text("done"))
+                    }
+                },
+            )
+            .unwrap();
+        base = base.sdk_mcp_server(server);
+    }
+    let options = base.build();
+    let mut open = async || {
+        let connect = tokio::spawn(ClaudeClient::connect(options.clone()));
+        let (_, mut peer) = rx.recv().await.unwrap();
+        let init = peer.read().await;
+        peer.ok(&init, json!({})).await;
+        (connect.await.unwrap().unwrap(), peer)
+    };
+    let (_first, mut a) = open().await;
+    let (_second, mut b) = open().await;
+    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait"}});
+    let cancel =
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+    tokio::time::timeout(Duration::from_secs(5), async {
+        a.mcp("original", "demo", call.clone()).await;
+        let mut original = calls.recv().await.unwrap();
+        a.mcp("duplicate", "demo", call.clone()).await;
+        let (outer, reply) = a.mcp_reply().await;
+        assert_eq!(outer, "duplicate");
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["error"]["code"], -32600);
+        assert!(calls.try_recv().is_err());
+
+        a.mcp("server", "other", call.clone()).await;
+        let server = calls.recv().await.unwrap();
+        b.mcp("connection", "demo", call.clone()).await;
+        let connection = calls.recv().await.unwrap();
+        let mut text_id = call.clone();
+        text_id["id"] = json!("7");
+        a.mcp("string", "demo", text_id).await;
+        let string = calls.recv().await.unwrap();
+
+        a.mcp("cancel", "demo", cancel.clone()).await;
+        a.mcp("again", "demo", cancel).await;
+        let mut replies = [
+            a.mcp_reply().await,
+            a.mcp_reply().await,
+            a.mcp_reply().await,
+        ];
+        replies.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(replies[0].0, "again");
+        assert_eq!(replies[1].0, "cancel");
+        assert_eq!(replies[0].1, json!({"jsonrpc":"2.0","result":{}}));
+        assert_eq!(replies[1].1, replies[0].1);
+        assert_eq!(replies[2].0, "original");
+        assert_eq!(replies[2].1["id"], 7);
+        assert_eq!(replies[2].1["error"]["code"], -32800);
+        original.closed().await; // The handler's pending future was dropped.
+
+        for (peer, release, expected, id) in [
+            (&mut a, server, "server", json!(7)),
+            (&mut b, connection, "connection", json!(7)),
+        ] {
+            release.send(()).unwrap();
+            let (outer, reply) = peer.mcp_reply().await;
+            assert_eq!(outer, expected);
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["content"][0]["text"], "done");
+        }
+        string.send(()).unwrap();
+        let (outer, reply) = a.mcp_reply().await;
+        assert_eq!(outer, "string");
+        assert_eq!(reply["id"], "7");
+
+        for outer in [
+            "after-cancel",
+            "after-success",
+            "outer-cancel",
+            "after-outer-cancel",
+        ] {
+            a.mcp(outer, "demo", call.clone()).await;
+            let mut release = calls.recv().await.unwrap();
+            if outer == "outer-cancel" {
+                a.write(json!({"type":"control_cancel_request","request_id":outer}))
+                    .await;
+                release.closed().await;
+            } else {
+                release.send(()).unwrap();
+                let (received, reply) = a.mcp_reply().await;
+                assert_eq!(received, outer);
+                assert_eq!(reply["result"]["content"][0]["text"], "done");
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -177,6 +358,9 @@ async fn reinitialize_replays_pending_approvals_once_and_preserves_receipts() {
     let count = calls.clone();
     let options = base
         .skills(["alpha"])
+        .hook(HookEvent::PostToolUse, None, |_| async {
+            HookOutput::default()
+        })
         .can_use_tool(move |req| {
             assert_eq!(req.request_id(), Some("approval"));
             count.fetch_add(1, Ordering::SeqCst);
@@ -186,18 +370,23 @@ async fn reinitialize_replays_pending_approvals_once_and_preserves_receipts() {
     let connect = tokio::spawn(ClaudeClient::connect(options));
     let (_, mut peer) = rx.recv().await.unwrap();
     let init = peer.read().await;
-    peer.ok(&init, json!({"revision":1})).await;
+    peer.ok(&init, json!({"revision":1,"hooks_applied":true}))
+        .await;
     let client = connect.await.unwrap().unwrap();
+    assert_eq!(client.hooks_applied().unwrap(), Some(true));
     let remote = async {
         let frame = peer.read().await;
         assert_eq!(frame["request"]["skills"], json!(["alpha"]));
+        assert!(frame["request"]["hooks"]["PostToolUse"].is_array());
         let approval = json!({"type":"control_request","request_id":"approval","request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}});
         peer.write(json!({"type":"control_response","response":{
-            "subtype":"success","request_id":frame["request_id"],"response":{"revision":2},
+            "subtype":"success","request_id":frame["request_id"],"response":{"revision":2,"hooks_applied":false},
             "pending_permission_requests":[approval,approval]
         }}))
         .await;
-        assert_eq!(peer.read().await["response"]["request_id"], "approval");
+        let reply = peer.read().await;
+        assert_eq!(reply["response"]["request_id"], "approval");
+        assert_eq!(reply["response"]["response"]["behavior"], "deny");
         peer.write(json!({"type":"system","subtype":"ready"})).await;
         for cancel in [true, false] {
             let request = peer.read().await;
@@ -215,7 +404,10 @@ async fn reinitialize_replays_pending_approvals_once_and_preserves_receipts() {
         }
     };
     let local = async {
-        assert_eq!(client.reinitialize().await.unwrap()["revision"], 2);
+        let latest = client.reinitialize().await.unwrap();
+        assert_eq!(latest["revision"], 2);
+        assert_eq!(latest["hooks_applied"], false);
+        assert_eq!(client.hooks_applied().unwrap(), Some(false));
         assert_eq!(client.initialize_response()["revision"], 1);
         assert!(matches!(client.next_message().await, Some(Ok(_))));
         let receipt = client.interrupt_with_receipt(true).await.unwrap().unwrap();
@@ -235,6 +427,52 @@ async fn reinitialize_replays_pending_approvals_once_and_preserves_receipts() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn blocking_hooks_remain_required_before_replaying_approvals() {
+    let (base, mut rx) = fixture();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let options = base
+        .hook_with_policy(
+            HookEvent::PreToolUse,
+            None,
+            None,
+            HookFailure::Block,
+            |_| async { Ok(HookOutput::default()) },
+        )
+        .can_use_tool(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { PermissionDecision::deny("blocked") }
+        })
+        .build();
+    for receipt in [
+        json!({"hooks_applied":false,"hook_on_failure_supported":true}),
+        json!({"hooks_applied":true}),
+    ] {
+        let connect = tokio::spawn(ClaudeClient::connect(options.clone()));
+        let (_, mut peer) = rx.recv().await.unwrap();
+        let init = peer.read().await;
+        peer.ok(
+            &init,
+            json!({"hooks_applied":true,"hook_on_failure_supported":true}),
+        )
+        .await;
+        let client = connect.await.unwrap().unwrap();
+        let remote = async {
+            let frame = peer.read().await;
+            peer.write(json!({"type":"control_response","response":{
+                "subtype":"success","request_id":frame["request_id"],"response":receipt,
+                "pending_permission_requests":[{"type":"control_request","request_id":"pending",
+                    "request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}}]
+            }}))
+            .await;
+        };
+        let (refreshed, ()) = tokio::join!(client.reinitialize(), remote);
+        assert!(matches!(refreshed, Err(Error::Protocol(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

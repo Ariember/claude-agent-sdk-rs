@@ -191,6 +191,12 @@ impl Extensions {
 
     pub(crate) fn initialize_fields(&self, options: &ClaudeOptions) -> Result<Map<String, Value>> {
         let mut fields = Map::new();
+        if options.initialize_mcp() {
+            fields.insert(
+                "mcpServers".into(),
+                Value::Object(options.external_servers()?),
+            );
+        }
         if let Some(SystemPrompt::Blocks(blocks)) = &options.system_prompt {
             fields.insert("systemPrompt".into(), json!(blocks));
         }
@@ -257,10 +263,11 @@ impl Extensions {
                 args.push(format!("{flag}={}", path.display()));
             }
         }
-        if self.delivery == Some(SettingsDelivery::Initialize)
-            && (self.settings.is_some()
-                || self.sandbox.is_some()
-                || self.managed_settings.is_some())
+        if options.initialize_mcp()
+            || (self.delivery == Some(SettingsDelivery::Initialize)
+                && (self.settings.is_some()
+                    || self.sandbox.is_some()
+                    || self.managed_settings.is_some()))
         {
             args.push("--await-initialize".into());
         }

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{ClaudeClient, PrewarmedClient};
@@ -38,6 +38,19 @@ pub struct ClaimOptions {
 /// An experimental CLI parked until a session directory is supplied.
 pub struct SpareProcess(ClaudeClient);
 
+/// The CLI's original claim receipt. Metadata may contain private account data.
+#[derive(Clone, Deserialize)]
+pub struct ClaimReceipt {
+    pub session_id: String,
+    /// Effective directory, or the requested path if omitted by an older CLI.
+    pub cwd: PathBuf,
+    pub parked_ms: Option<u64>,
+    pub sdk_mcp_settled: Option<bool>,
+    pub initialize: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 /// Initialize a process without binding its session. An explicit launch cwd
 /// selects the parking directory. Custom transports manage their own location.
 pub async fn prewarm_spare(mut options: ClaudeOptions) -> Result<SpareProcess> {
@@ -51,6 +64,11 @@ pub async fn prewarm_spare(mut options: ClaudeOptions) -> Result<SpareProcess> {
 }
 
 impl SpareProcess {
+    /// The returned future survives claim or drop and does not keep the spare alive.
+    pub fn exited(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.0.control().transport.finished()
+    }
+
     pub fn process_id(&self) -> u32 {
         self.0.process_id()
     }
@@ -61,10 +79,21 @@ impl SpareProcess {
 
     /// Consume this spare exactly once. A failed claim drops the connection.
     pub async fn claim(
+        self,
+        cwd: impl AsRef<Path>,
+        options: ClaimOptions,
+    ) -> Result<PrewarmedClient> {
+        self.claim_with_receipt(cwd, options)
+            .await
+            .map(|(warm, _)| warm)
+    }
+
+    /// Claim this process and retain the CLI's claim metadata.
+    pub async fn claim_with_receipt(
         mut self,
         cwd: impl AsRef<Path>,
         mut options: ClaimOptions,
-    ) -> Result<PrewarmedClient> {
+    ) -> Result<(PrewarmedClient, ClaimReceipt)> {
         let cwd = cwd.as_ref();
         let path = cwd
             .to_str()
@@ -139,10 +168,18 @@ impl SpareProcess {
                 options: &options,
             })
             .await?;
-        if !receipt["session_id"].is_string() {
+        let fields = receipt
+            .as_object_mut()
+            .ok_or(Error::Protocol("invalid claim_session receipt"))?;
+        if !fields.contains_key("cwd") {
+            fields.insert("cwd".into(), serde_json::to_value(&cwd)?);
+        }
+        let receipt: ClaimReceipt = serde_json::from_value(receipt)
+            .map_err(|_| Error::Protocol("invalid claim_session receipt"))?;
+        if receipt.session_id.trim().is_empty() || receipt.cwd.as_os_str().is_empty() {
             return Err(Error::Protocol("invalid claim_session receipt"));
         }
-        if let Some(init) = receipt.get_mut("initialize") {
+        if let Some(mut init) = receipt.initialize.clone() {
             let session = Arc::get_mut(&mut client.0).expect("unclaimed client is exclusive");
             let fields = init
                 .as_object_mut()
@@ -152,7 +189,7 @@ impl SpareProcess {
                     fields.entry(key).or_insert_with(|| value.clone());
                 }
             }
-            session.init = init.take();
+            session.init = init;
         }
         if let Some(model) = options.model {
             client.set_model(model).await?;
@@ -163,6 +200,6 @@ impl SpareProcess {
         if !after.is_empty() {
             client.apply_flag_settings(Value::Object(after)).await?;
         }
-        Ok(PrewarmedClient(self.0))
+        Ok((PrewarmedClient(self.0), receipt))
     }
 }

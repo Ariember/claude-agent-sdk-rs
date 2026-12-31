@@ -343,6 +343,75 @@ fn allow_read_entries_reopening_option_deny_read_are_removed_unix_and_windows() 
 }
 
 #[test]
+fn inline_and_typed_network_denials_are_combined_in_dispatched_settings() {
+    let rule = json!({
+        "domain": ["one.example", "*.two.example"],
+        "access": "write",
+        "path": "/api/**",
+        "when": "request_method == 'POST'",
+        "unless": ["/api/health", {
+            "domain":"one.example", "path":["/graphql"], "mutations":[],
+            "when":"request_port == 443"
+        }],
+        "reason": "Read only",
+        "yesLasts": "session",
+        "yesCovers": ["/api/*"]
+    });
+    let base = json!({"sandbox":{"network":{
+        "deny":["base.example", "shared.example"],
+        "deniedDomains":["legacy.example"],
+        "httpProxyPort":8080,
+        "socksProxyPort":1080
+    }}});
+    assert_eq!(
+        dispatched_settings(ClaudeOptions::builder().settings(base.clone())),
+        base
+    );
+    let sandbox = SandboxSettings {
+        network: Some(SandboxNetworkConfig {
+            deny: Some(vec![
+                "shared.example".into(),
+                serde_json::from_value(rule.clone()).unwrap(),
+                "new.example".into(),
+            ]),
+            http_proxy_port: Some(9090),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let dispatched = dispatched_settings(ClaudeOptions::builder().settings(base).sandbox(sandbox));
+    assert_eq!(
+        dispatched["sandbox"]["network"],
+        json!({
+            "deny":["base.example", "shared.example", rule, "new.example"],
+            "deniedDomains":["legacy.example"],
+            "httpProxyPort":9090
+        })
+    );
+}
+
+#[test]
+fn malformed_network_denials_fail_before_launch_without_echoing_the_rule() {
+    let secret = "private.example";
+    for rule in [
+        json!({"domain":[], "reason":secret}),
+        json!({"domain":secret,"access":"read"}),
+        json!({"domain":secret,"path":[]}),
+        json!({"domain":secret,"unless":[{"domain":[]}]}),
+        json!({"domain":secret,"unless":[{"unknown":true}]}),
+        json!({"domain":secret,"unexpected":true}),
+        json!({"domain":secret,"yesCovers":[]}),
+        json!({"path":secret}),
+    ] {
+        assert_invalid_redacted(
+            Some(json!({"sandbox":{"network":{"deny":[rule]}}})),
+            None,
+            secret,
+        );
+    }
+}
+
+#[test]
 fn inherited_proxy_ports_are_removed_when_network_domain_rules_are_added() {
     let base = json!({
         "sandbox": {
@@ -362,6 +431,10 @@ fn inherited_proxy_ports_are_removed_when_network_domain_rules_are_added() {
         },
         SandboxNetworkConfig {
             denied_domains: Some(vec!["blocked.example".into()]),
+            ..Default::default()
+        },
+        SandboxNetworkConfig {
+            deny: Some(vec!["blocked.example".into()]),
             ..Default::default()
         },
         SandboxNetworkConfig {
@@ -410,6 +483,10 @@ fn inherited_proxy_ports_are_removed_when_network_domain_rules_are_added() {
     for network in [
         SandboxNetworkConfig {
             denied_domains: Some(vec![]),
+            ..Default::default()
+        },
+        SandboxNetworkConfig {
+            deny: Some(vec![]),
             ..Default::default()
         },
         SandboxNetworkConfig {

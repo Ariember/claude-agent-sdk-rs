@@ -80,6 +80,13 @@ impl ClaudeClient {
         self.init_field("agents", "missing or invalid initialization agents")
     }
 
+    /// Whether the peer applied the hooks in the latest successful initialize.
+    /// A remote peer can ignore hooks on reinitialization. Older peers may omit
+    /// this receipt, in which case the result is `None`.
+    pub fn hooks_applied(&self) -> Result<Option<bool>> {
+        self.init_field("hooks_applied", "invalid hooks_applied receipt")
+    }
+
     /// Account data from the last successful initialization, if disclosed.
     pub fn account_info(&self) -> Result<Option<AccountInfo>> {
         self.init_field("account", "invalid initialization account")

@@ -22,7 +22,7 @@ pub struct BackgroundTask {
 }
 
 fn is_agent_type(task_type: Option<&str>) -> bool {
-    matches!(task_type, Some("local_agent" | "local_workflow") | None)
+    matches!(task_type, Some("local_agent" | "local_workflow"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,11 +75,9 @@ fn result_prompt_uuids(result: &ResultMessage) -> Option<Vec<&str>> {
 
 fn is_prompted_result(result: &ResultMessage) -> bool {
     result
-        .extra
-        .get("origin")
-        .and_then(|origin| origin.get("kind"))
-        .and_then(Value::as_str)
-        .is_none_or(|kind| kind == "human")
+        .origin
+        .as_ref()
+        .is_none_or(|origin| origin.kind == crate::MessageOriginKind::Human)
 }
 
 fn queued_turn_count(result: &ResultMessage) -> u64 {
@@ -149,12 +147,12 @@ struct PendingPrompt {
 }
 
 /// The reader and interrupt control reply can run in either order. Only an
-/// idle consumed since the request, with no intervening result or new input,
+/// idle consumed since the request, with no intervening answer or new input,
 /// can finish that interrupted response.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InterruptPoint {
     prompts: u64,
-    results: u64,
+    answers: u64,
     idles: u64,
 }
 
@@ -171,6 +169,9 @@ pub(crate) struct PromptLedger {
     progress: InterruptPoint,
     interrupted: Option<Interrupted>,
     interrupted_result: bool,
+    // A late ack can outlive the response stream. Unlike its read boundary,
+    // cleanup must survive a subsequent send until the inbox is polled again.
+    retire_agents: bool,
     idle: bool,
     written_at_last_answer: u64,
     results_list_prompts: bool,
@@ -218,9 +219,9 @@ impl PromptLedger {
         // The consumer can have received the interrupted result already,
         // before the control request was acknowledged.
         self.interrupted_result = point.prompts == self.progress.prompts
-            && self.progress.results > point.results
+            && self.progress.answers > point.answers
             && self.pending.is_empty();
-        if point.prompts == self.progress.prompts && point.results == self.progress.results {
+        if point.prompts == self.progress.prompts && point.answers == self.progress.answers {
             // A legacy peer says nothing about the queue. Only the prompt
             // at its head can be retired by an idle without a result.
             let prompts: HashSet<_> = self
@@ -237,6 +238,7 @@ impl PromptLedger {
             self.interrupted = (self.pending.is_empty() || !prompts.is_empty())
                 .then_some(Interrupted { point, prompts });
         }
+        self.retire_agents |= self.interrupted_result || self.interrupted_idle();
     }
 
     pub fn interrupted_idle(&self) -> bool {
@@ -245,6 +247,10 @@ impl PromptLedger {
                 .interrupted
                 .as_ref()
                 .is_some_and(|interrupt| self.progress.idles > interrupt.point.idles)
+    }
+
+    pub fn interrupted_result(&self) -> bool {
+        self.interrupted_result
     }
 
     pub fn finish_interrupt(&mut self) {
@@ -257,8 +263,6 @@ impl PromptLedger {
     }
 
     pub fn account_result(&mut self, result: &ResultMessage) -> bool {
-        self.progress.results += 1;
-        let interrupted = self.interrupted.take();
         let answered = if let Some(ids) = result_prompt_uuids(result) {
             self.results_list_prompts = true;
             let before = self.pending.len();
@@ -278,8 +282,16 @@ impl PromptLedger {
             self.written_at_last_answer = self.progress.prompts;
         }
         self.drop_finished();
-        self.interrupted_result = interrupted
-            .is_some_and(|i| i.point.prompts == self.progress.prompts && self.pending.is_empty());
+        // A background result naming no pending prompt cannot consume the
+        // interrupt intended for the foreground turn.
+        if answered || self.pending.is_empty() {
+            self.progress.answers += 1;
+            let interrupted = self.interrupted.take();
+            self.interrupted_result = interrupted.as_ref().is_some_and(|i| {
+                i.point.prompts == self.progress.prompts && self.pending.is_empty()
+            });
+            self.retire_agents |= interrupted.is_some();
+        }
         answered
     }
 
@@ -363,6 +375,7 @@ impl TaskState {
     }
 
     pub fn observe(&mut self, message: &Message, ledger: &mut PromptLedger) -> FrameEffect {
+        self.apply_interrupt(ledger);
         let mut effect = FrameEffect::default();
         match message {
             Message::System(event) => {
@@ -435,6 +448,7 @@ impl TaskState {
             Message::Result(result) => {
                 effect.is_result = true;
                 effect.result_answered = ledger.account_result(result);
+                self.apply_interrupt(ledger);
                 effect.queued_turns = queued_turn_count(result);
             }
             _ => {
@@ -459,14 +473,16 @@ impl TaskState {
         !self.active_agents.is_empty()
     }
 
-    pub fn foreground_interrupted(&self, ledger: &PromptLedger) -> bool {
-        self.preserve_agents_on_interrupt && ledger.interrupted_result
+    pub fn apply_interrupt(&mut self, ledger: &mut PromptLedger) {
+        if std::mem::take(&mut ledger.retire_agents) {
+            self.finish_interrupted_agents();
+        }
     }
 
     /// The CLI can stop agents at interrupt without sending their terminal
     /// notifications. Do not carry those waits into the next user turn.
     /// The public snapshot still reflects exactly what the CLI last reported.
-    pub fn finish_interrupted_agents(&mut self) {
+    fn finish_interrupted_agents(&mut self) {
         if self.preserve_agents_on_interrupt {
             return;
         }
@@ -497,6 +513,30 @@ impl TaskState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unrelated_result_does_not_consume_a_foreground_interrupt() {
+        for early_ack in [true, false] {
+            let mut ledger = PromptLedger::default();
+            ledger.record("active".into());
+            let point = ledger.interrupt_point();
+            if early_ack {
+                ledger.confirm_interrupt(point, None);
+            }
+            let result = serde_json::from_value(json!({
+                "is_error":false,"subtype":"success","session_id":"s",
+                "origin":{"kind":"task-notification"},"user_message_uuids":[]
+            }))
+            .unwrap();
+            assert!(!ledger.account_result(&result));
+            if !early_ack {
+                ledger.confirm_interrupt(point, None);
+            }
+            assert!(ledger.on_idle());
+            ledger.finish_interrupt();
+            assert_eq!(ledger.len(), 0);
+        }
+    }
 
     #[test]
     fn finishing_an_interrupt_keeps_surviving_and_new_prompts() {
@@ -663,6 +703,10 @@ mod tests {
             errors: None,
             structured_output: None,
             model_usage: None,
+            origin: None,
+            terminal_reason: None,
+            stop_reason: None,
+            api_error_status: None,
             uuid: None,
             user_message_uuids: Some(vec!["a".into()]),
             extra: Map::new(),

@@ -74,9 +74,11 @@ while let Some(item) = output.next().await {
 ```
 
 - `prewarm` 提前启动并完成初始化，之后用 `warm.query(...)` 或 `warm.into_client()` 接管同一连接。未使用时直接丢弃会回收连接。
+- 需要一边迭代一边追加提示时，使用 `let mut run = query_controlled("开始", options).await?;` 或 `warm.query_controlled(...)`。用 `run.next().await` 读消息，收到结果后可继续 `run.send_message("继续").await?`。并发控制使用 `let handle = run.client();`，例如在另一个任务中调用 `handle.interrupt().await?`。输入流结束后连接仍保持开放，最后调用 `run.close().await?`。
 - 需要在领取时选择目录可用实验性的 `prewarm_spare(options).await?.claim(cwd, ClaimOptions::default()).await?`。领取只执行一次，可指定权限模式、模型、追加提示词等。要求 CLI 支持 `--await-claim`，仅用于无外部存储的新会话。
+- `spare.claim_with_receipt(cwd, options).await?` 返回预热客户端与 `ClaimReceipt`，包含目录、会话 ID、停放时长、SDK MCP 就绪状态和原始初始化信息。可在领取前取得 `let exited = spare.exited();`，领取后仍可独立等待 `exited.await?`，监听不会阻止进程回收。
 - 每次最多保留 64 条未确认的输入，与 [CLI 结果中的 UUID 列表上限](https://code.claude.com/docs/en/agent-sdk/typescript#user_message_uuids)一致。CLI 报告 `command_lifecycle` 丢弃或取消后，无需为该输入再等一条结果。`ResultMessage.user_message_uuids` 保留本轮确认的 UUID 列表。
-- `wait_for_background_agents(true)` 让 `query` 和 `receive_response()` 等待本地子代理、工作流以及主会话的后续响应。可能收到多条 `result`。只有 `task_started` 会登记在途代理，终态由 `task_notification` 或 `task_updated` 确认。`list_background_tasks()` 展示 CLI 最近一次快照，快照里的任务不会暂停等待计时。
+- `wait_for_background_agents(true)` 让 `query` 和 `receive_response()` 等待本地子代理、工作流以及主会话的后续响应。可能收到多条 `result`。仅当 `task_started` 明确报告 `local_agent` 或 `local_workflow` 时暂停轮间计时，终态由 `task_notification` 或 `task_updated` 确认。`list_background_tasks()` 展示 CLI 最近一次快照。快照和缺少任务类型的启动通知都不会暂停计时。
 - `wait_for_background_tasks(true)` 同时等待命令、监视器和快照中非驻留的任务，包括重连后仅在快照中出现的代理。两种等待方式以后设置的为准。可用 `stop_task` 停止任务，或用 Tokio 的 `timeout` 限制整段操作。
 - 传输没有报告会话状态且首个结果到达时仍有在途代理，双向查询会在代理结束后继续开放输入，供父代理的后续轮次调用审批、Hook 或 MCP。没有在途代理的下一条结果、会话空闲、EOF 或轮间等待到期均可结束等待。
 - `background_wait_ceiling(Duration::from_secs(30))` 限制收到结果后等待下一轮的时间。默认读取子进程环境的 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`，缺失或格式错误时用 10 分钟，最大值为 2,147,483,647 毫秒。显式设置接受该范围内的整毫秒，优先于环境变量，零关闭此上限。自定义传输仅设置 SDK 侧计时。
@@ -124,6 +126,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 传输仍可用时，调用 `client.reinitialize().await?` 刷新能力并重新分发 CLI 列出的待处理请求。原始 `initialize_response()` 保留启动快照，类型化查询读取最近一次成功初始化的数据。
 
+远端可能忽略重复注册的普通 Hook。这时待审批仍会重放，可检查 `client.hooks_applied()?`，旧版对端可能没有回执。首次注册被拒绝、阻断式 Hook 被拒绝或对端未确认支持失败阻断时，初始化会报错。
+
 旧连接已收到 EOF、报告进程退出或完成关闭后，用 `let client = client.reconnect().await?;` 建立新连接。旧客户端及其克隆保持断开。每条连接只能成功替换一次，失败后可以再次尝试。SDK 复用启动配置和已注册的回调，不重发用户输入或运行时控制请求。
 
 - 本机重连按已知会话 UUID 恢复持久化记录，重连时不会再次分支或截断会话。无可用 UUID、关闭持久化或使用已领取的 spare 进程时，重连会报错。新进程只能恢复已保存的历史。
@@ -167,11 +171,17 @@ let options = ClaudeOptions::builder()
 
 用 `ToolPermissionRequest::typed_permission_suggestions()` 读取权限建议，未知类型保留原始字段。只接受已知类型时可用 `permission_updates()`。审批方应逐项核对工具、规则和作用域。通过 `PermissionDecision::allow_with_permissions` 或 `allow_with_input_and_permissions` 返回 `PermissionUpdate`，支持增删或替换规则、切换权限模式、增删目录。CLI 根据 `PermissionUpdateDestination` 应用或保存规则，`Session` 仅本次会话有效，`UserSettings`、`ProjectSettings`、`LocalSettings` 分别写入用户、共享项目和本机项目设置，`CliArg` 指定命令行作用域。
 
-`external_mcp_server(name, config)` 支持 `McpServerConfig` 的 `Stdio`、`Http` 和 `Sse`，可与 `sdk_mcp_server`、`mcp_config_file(path)` 同时使用。文件路径相对 CLI 工作目录解析。请使用不同的服务名，并用 `get_mcp_status()` 检查连接。SDK 将程序传入的外部配置写入临时文件，避免请求头和环境变量出现在进程命令行中。只加载可信的配置与命令。
+`external_mcp_server(name, config)` 支持 `McpServerConfig` 的 `Stdio`、`Http` 和 `Sse`，可与 `sdk_mcp_server`、`mcp_config_file(path)` 同时使用。文件路径相对 CLI 工作目录解析。请使用不同的服务名，并用 `get_mcp_status()` 检查连接。只加载可信的配置与命令。
+
+- 本地启动默认通过临时文件传递外部服务配置。使用 `mcp_servers_delivery(McpServersDelivery::Initialize)` 时通过 stdin 下发，首次启动须收到 `mcp_servers_applied: true`。这只表示配置已接收，连接状态仍需单独查询。
+- 启动和动态配置均支持 `config.with_timeout(Duration::from_secs(30)).with_always_load(true)`。超时按单次工具调用计算，接受 1000 至 2147483647 整毫秒。常驻工具会增加初始提示的开销。
+- 同一连接的同一进程内服务会拒绝仍在处理的重复 JSON-RPC 请求 ID。`notifications/cancelled` 按内层 `requestId` 取消异步调用，已完成的外部写入无法撤销。
 
 ### 强类型 Hook 与超时
 
 `typed_hook` 的第三个参数是此匹配器的超时，`None` 沿用 `callback_timeout`。保留原始请求时可用 `hook_with_timeout` 和 `request.typed_input()?`。SDK 识别 35 种事件，未知事件进入 `HookInput::Unknown`，已知事件格式错误会拒绝调用。具体可触发的事件取决于 CLI 版本。
+
+`PostToolBatchHookInput::tool_calls()` 和 `InterruptHookInput::source()` 同时支持新旧字段名。中断事件还可读取 `reason` 和 `via`。
 
 ```rust
 use claude_agent_sdk::{ClaudeOptions, HookEvent, HookInput, HookOutput};
@@ -195,6 +205,8 @@ let options = ClaudeOptions::builder()
 ## 代理、Skills 和启动配置
 
 用 `define_agent` 逐个注册或用 `agents` 批量设置。定义随初始化请求写入 stdin。单个会话可用 `agent(name)` 指定主代理，给主代理开放 `Agent` 工具后可以委派子任务。`forward_subagent_text(true)` 将子代理文本转发到带有 `parent_tool_use_id` 的消息。
+
+`AgentDefinition` 支持 `omit_claude_md`、`auto_compact_window`、`observer`、`observer_message` 和 `Effort::Numeric(20)`。从 JSON 加载时使用 camelCase，未知字段会报错。主会话的推理强度仍使用命名等级。
 
 独立任务使用 `run_agents`。下例最多同时启动两个进程，按输入下标区分结果。每个进程单独计费和限制预算，单个任务出错后可以继续读其他任务。不要在共享配置里指定主代理、会话 ID 或恢复选项。
 
@@ -228,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `claude_code_preset()` 可恢复完整预设。只有完整预设支持 `exclude_dynamic_sections(true)`。支持快照的 CLI 可用 `system_prompt_snapshot(false)` 请求每次重新渲染。
 - `system_prompt_blocks(["固定规则", SYSTEM_PROMPT_DYNAMIC_BOUNDARY, "本次会话的上下文"])` 通过初始化请求发送分块提示词。可选的分界标记独占一项，最多出现一次，后面的内容排除在跨会话共享缓存前缀之外。也可用 `system_prompt_file(path)` 让 CLI 从文件读取提示词。预设、文本、数组和文件以后设置的为准，都能配合 `append_system_prompt`。
 - `settings(json)` 和 `managed_settings(json)` 默认通过命令行传递，内容可能对本机其他用户可见。涉及敏感配置时请使用 `settings_delivery(SettingsDelivery::Initialize)`，SDK 通过 stdin 传递并要求 CLI 确认。
+- `sandbox.network.deny` 可同时包含域名和结构化规则。使用 `SandboxNetworkDeny` 传入路径、写入限制、条件及例外。规则由 CLI 执行。
 - `settings_file(path)` 与内联 `settings` 互斥。单独使用时传入文件路径，与 `sandbox` 同用时 SDK 按 CLI 工作目录读取 UTF-8 JSON 对象，保留以文件目录为基准的权限和沙箱路径，合并后默认通过 stdin 发送。显式选择 `SettingsDelivery::Argv` 会把文件内容放入命令行。源文件保持不变，加入沙箱禁止写入列表，非绕过权限模式下还要求编辑审批。读取或解析失败会终止启动。
 - `skills(["report", "plugin:review"])` 通过初始化请求过滤主会话中的技能，并添加相应的 `Skill(name)` 允许规则。显式空列表过滤全部技能，省略时不筛选。`all_skills()` 允许全部已发现的技能。默认从用户和项目配置发现技能，显式 `setting_sources` 优先。限制内置工具时记得包含 `Skill`。
 - `plugin_dir(path)` 可多次加载可信本地插件目录或 zip。`add_dir(path)` 允许 CLI 访问额外目录。插件可执行代码，请核对来源。
@@ -327,6 +340,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 先关闭写入该记录的客户端。`delete_session(id, Some(&cwd))` 永久删除主记录。如需同时清除同名目录中的子代理记录和工具输出，改用 `delete_session_with_subagents`。两者都保留文件备份。跨项目查找遇到重复 UUID 会拒绝操作。使用 `.no_session_persistence(true)` 时不应依赖后续恢复。
 
 本地 `SessionQuery` 默认查找同一 Git 仓库的其他工作树，使用 `include_worktrees(false)` 限定当前目录。修改和删除始终遵守指定目录。历史保留可见的压缩摘要，支持嵌套子代理目录和 `.meta.json` 记录的父代理、工具调用关系。
+
+- `store.archive_session(id, Some(&cwd))?` 与 `unarchive_session` 修改本地归档标记。列表仍包含归档会话。查看 `SessionInfo.archived` 判断状态，新用户提示会解除归档。外部存储不读写该标记。
+- 本地列表用 `include_programmatic(false)` 排除 SDK、守护进程和嵌套终端创建的会话。历史用 `include_system_messages(true)` 包含系统消息，两种筛选都在分页前执行。
+- 镜像补写后按父链恢复历史。并行工具优先匹配同一助手响应的直接子结果，按时间展示调用。排队提示可用原始 `source_uuid` 读取和截断分支。
 
 用 `session_name("标题")` 设置启动名称。关闭写入进程后，调用 `store.rename_session(id, "新标题", Some(&cwd))?` 或 `store.tag_session(id, Some("待复核"), Some(&cwd))?` 追加元数据。标签传 `None` 即可清除。
 
@@ -431,7 +448,10 @@ async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
 | `toggle_mcp_server(name, enabled)`、`reconnect_mcp_server(name)` | 启停或重连服务。实测 CLI `2.1.358` 支持 stdio 重连，直接重连进程内 SDK 服务会被拒绝，可先禁用再启用。 |
 | `stop_task(id)` | 传入 `SystemMessage::task_id()` 返回的后台任务 ID。请求确认后，继续读取任务状态通知。 |
 | `get_context_usage()` | 获取上下文用量。用 `get_context_usage_with_detail` 选择 `Summary` 或 `Full`。 |
+| `get_context_usage_typed(detail)` | 返回 `ContextUsage`，可读取各分类、工具、消息和 API 的用量。传 `None` 沿用 CLI 默认详细程度。 |
 | `set_max_thinking_tokens(limit)` | 在支持的模型上更新后续轮次的推理预算，`Some(0)` 关闭推理，`None` 恢复启动配置。 |
+| `set_thinking_display(display)` | 单独切换显示模式，传 `None` 清除覆盖。短标题 `Highlights` 受模型和服务端限制。 |
+| `set_max_thinking_tokens_with_display(limit, display)` | 同时设置预算和显示。CLI 拒绝显示模式时，预算仍可能已生效。 |
 
 动态配置支持 `Stdio`、`Http`、`Sse` 和 `Sdk(server)`。保留已有进程内服务时，按原名称传入 `ExistingSdk`。替换同名回调前请先移除旧服务。只加载可信配置，避免记录服务参数、请求头和状态中的私有数据。
 
@@ -465,6 +485,7 @@ Windows 下优先使用原生 `claude.exe`。识别到标准 npm 或 pnpm 的 Cl
 - `src/transport.rs` 使用 `tokio::process` 和三个独立管道任务。基础参数为 `--print --input-format stream-json --output-format stream-json --verbose`，注册审批回调时追加 `--permission-prompt-tool stdio`。本机 CLI 的帮助未单列该参数，已用真实握手验证。
 - `src/control.rs` 和 `src/runtime.rs` 负责控制请求，使用 `request_id` 关联乱序返回。反向请求并发调度，支持 `control_cancel_request`。
 - `Message` 可直接匹配 `RateLimitEvent`、`ConversationReset`、`ToolProgress` 等事件。对 `Message::System` 调用 `typed()` 可得到 `SystemEvent`，包括任务启动、进度、更新、完成和会话状态变化。未知消息或块保留为 `Unknown(Value)`，扩展字段保存在 `extra` 中。已知帧缺失必需字段会报错。
+- `ResultMessage` 的 `origin` 标明触发来源，`stop_reason` 和 `terminal_reason` 分别描述模型与代理循环的结束原因。`typed_usage()?` 读取本轮用量，`typed_model_usage()?` 读取分模型累计值，跨轮统计取最新值。`ContentBlock::ServerToolUse` 和 `ServerToolResult` 表示服务端执行的工具，宿主无需回传结果。
 - `src/mcp.rs` 实现[工具服务](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)与分发。`src/sessions.rs` 和 `src/sessions/transcript.rs` 负责本地会话定位及历史重建。
 - `src/client.rs`、`src/options.rs` 和 `src/error.rs` 提供公开 API、配置和错误类型。
 

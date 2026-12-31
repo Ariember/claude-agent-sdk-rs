@@ -35,18 +35,24 @@ pub(super) struct ExtractedMetadata {
     pub(super) cwd: Option<String>,
 }
 
+struct MetadataGap {
+    start: u64,
+    len: u64,
+    lines_read: usize,
+}
+
 // Metadata needs only the beginning and end of large transcripts. Read through
 // the line boundary so UTF-8 text and individual messages are never split.
 fn read_entries(
     path: &Path,
     metadata_size: Option<u64>,
     mut visit: impl FnMut(Value) -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<MetadataGap>> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut line = String::new();
     let mut offset = 0;
     let mut line_no = 0;
-    let mut skipped = false;
+    let mut gap = None;
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
@@ -55,20 +61,24 @@ fn read_entries(
         }
         offset += n as u64;
         line_no += 1;
-        if let Some((entry, _)) = parse_entry(&line, line_no, skipped)? {
+        if let Some((entry, _)) = parse_entry(&line, line_no, gap.is_some())? {
             visit(entry)?;
         }
         if let Some(size) = metadata_size
-            && !skipped
+            && gap.is_none()
             && offset >= METADATA_WINDOW as u64
             && size.saturating_sub(offset) > METADATA_WINDOW as u64
         {
-            reader.seek(SeekFrom::Start(size - METADATA_WINDOW as u64 - 1))?;
-            reader.skip_until(b'\n')?;
-            skipped = true;
+            let tail = reader.seek(SeekFrom::Start(size - METADATA_WINDOW as u64 - 1))?;
+            let end = tail + reader.skip_until(b'\n')? as u64;
+            gap = Some(MetadataGap {
+                start: offset,
+                len: end - offset,
+                lines_read: line_no,
+            });
         }
     }
-    Ok(())
+    Ok(gap)
 }
 
 pub(super) fn parse_entry(
@@ -204,7 +214,7 @@ impl InfoBuilder {
         Value::Object(map)
     }
 
-    fn observe(&mut self, row: &Value) -> Result<()> {
+    fn observe(&mut self, row: &Value) -> Result<Option<u64>> {
         if !row.is_object() {
             return Err(Error::Protocol("invalid stored transcript entry"));
         }
@@ -215,10 +225,7 @@ impl InfoBuilder {
         if self.cwd.is_none() {
             self.cwd = field(row, "cwd");
         }
-        let ts = &row["timestamp"];
-        let parsed_ts = ts
-            .as_u64()
-            .or_else(|| ts.as_str().and_then(parse_iso8601_millis));
+        let parsed_ts = timestamp_millis(row);
         if self.created_at.is_none() {
             self.created_at = parsed_ts;
         }
@@ -244,7 +251,7 @@ impl InfoBuilder {
                     && row.get("toolUseResult").is_none()
                     && !has_tool_result_block(&row["message"]) =>
             {
-                if let Some(text) = message_text(&row["message"]).map(str::trim) {
+                for text in message_texts(&row["message"]).map(str::trim) {
                     if let Some(command_name) = text
                         .strip_prefix("<command-name>")
                         .and_then(|s| s.split_once("</command-name>"))
@@ -255,12 +262,13 @@ impl InfoBuilder {
                     }
                     if !text.is_empty() && !is_skipped_first_prompt(text) {
                         self.first_prompt = Some(truncate_prompt(text));
+                        break;
                     }
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(parsed_ts)
     }
 
     fn observe_serialized(&mut self, row: &Value) -> Result<()> {
@@ -305,6 +313,7 @@ impl InfoBuilder {
                 cwd: self.cwd,
                 tag: self.tag,
                 created_at: self.created_at,
+                archived: None,
             }),
             cwd,
         })
@@ -324,10 +333,133 @@ impl Write for ByteCounter {
     }
 }
 
-pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<ExtractedMetadata> {
+/// Local-only flags do not belong in a shared store's summary sidecar.
+#[derive(Default)]
+pub(super) struct LocalMetadata {
+    sdk_entrypoint: Option<bool>,
+    daemon: bool,
+    first_nested: Option<bool>,
+    last_nested: bool,
+    latest_prompt: Option<u64>,
+    gap: Option<MetadataGap>,
+}
+
+impl LocalMetadata {
+    fn observe(&mut self, row: &Value, timestamp: Option<u64>) {
+        if self.sdk_entrypoint.is_none()
+            && let Some(source) = row["entrypoint"].as_str()
+        {
+            self.sdk_entrypoint = Some(matches!(source, "sdk-cli" | "sdk-ts" | "sdk-py"));
+        }
+        if row.get("parentUuid").is_some() {
+            self.last_nested = row["nestedSession"] == true;
+            if self.first_nested.is_none() {
+                self.first_nested = Some(self.last_nested);
+                self.daemon = matches!(
+                    row["sessionKind"].as_str(),
+                    Some("daemon" | "daemon-worker")
+                );
+            }
+        }
+        if timestamp > self.latest_prompt && is_new_prompt(row) {
+            self.latest_prompt = timestamp;
+        }
+    }
+
+    pub(super) fn programmatic(&self) -> bool {
+        // A nested terminal session may later be resumed interactively.
+        self.sdk_entrypoint == Some(true)
+            || self.daemon
+            || (self.first_nested == Some(true) && self.last_nested)
+    }
+
+    pub(super) fn prompted_since(&self, path: &Path, modified: u64, at: u64) -> Result<bool> {
+        if self.latest_prompt.is_some_and(|ts| ts > at) {
+            return Ok(true);
+        }
+        // A large tool result can push a new prompt out of both metadata
+        // windows. Only scan the omitted region if the transcript changed.
+        let Some(gap) = self.gap.as_ref().filter(|_| modified >= at) else {
+            return Ok(false);
+        };
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(gap.start))?;
+        let reader = BufReader::new(file.take(gap.len));
+        for (i, line) in reader.lines().enumerate() {
+            if let Some((row, _)) = parse_entry(&line?, gap.lines_read + i + 1, false)?
+                && timestamp_millis(&row).is_some_and(|ts| ts > at)
+                && is_new_prompt(&row)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn is_new_prompt(row: &Value) -> bool {
+    if !conversation(row, ChainMode::Main) {
+        return false;
+    }
+    let (content, origin) = if let Some(prompt) = queued_prompt(row) {
+        (prompt, &row["attachment"]["origin"])
+    } else if row["type"] == "user"
+        && ![
+            "isCompactSummary",
+            "isVirtual",
+            "textNotTyped",
+            "handedOff",
+            "queueSkipAttachments",
+        ]
+        .iter()
+        .any(|key| row[*key] == true)
+        && row.get("toolUseResult").is_none()
+        && row.get("wakeupSource").is_none()
+        && row.get("scheduledTaskId").is_none()
+    {
+        (&row["message"]["content"], &row["origin"])
+    } else {
+        return false;
+    };
+    if !origin.is_null() && origin["kind"] != "human" {
+        return false;
+    }
+    let is_prompt_text = |text: &str| {
+        let text = text.trim();
+        !text.is_empty()
+            && (if origin["kind"] == "human" {
+                !text.starts_with("<command-name>")
+            } else {
+                !is_skipped_first_prompt(text) || text.starts_with("<command-message>")
+            })
+    };
+    if let Some(text) = content.as_str() {
+        return is_prompt_text(text);
+    }
+    let mut prompt = false;
+    for block in content.as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("tool_result") => return false,
+            Some("image" | "document") => prompt = true,
+            Some("text") => prompt |= block["text"].as_str().is_some_and(is_prompt_text),
+            _ => {}
+        }
+    }
+    prompt
+}
+
+pub(super) fn info(
+    path: &Path,
+    meta: &fs::Metadata,
+    id: &str,
+) -> Result<(ExtractedMetadata, LocalMetadata)> {
     let mut builder = InfoBuilder::default();
-    read_entries(path, Some(meta.len()), |row| builder.observe(&row))?;
-    builder.finish(id, meta.len(), |_| {
+    let mut local = LocalMetadata::default();
+    local.gap = read_entries(path, Some(meta.len()), |row| {
+        local.observe(&row, builder.observe(&row)?);
+        Ok(())
+    })?;
+    let metadata = builder.finish(id, meta.len(), |_| {
         let last_modified = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
@@ -336,7 +468,8 @@ pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Extract
         last_modified
             .try_into()
             .map_err(|_| Error::Protocol("session timestamp outside supported range"))
-    })
+    })?;
+    Ok((metadata, local))
 }
 
 pub(super) fn metadata_from_entries(
@@ -381,6 +514,12 @@ pub(super) fn metadata_from_summary_data(
     })
 }
 
+fn timestamp_millis(row: &Value) -> Option<u64> {
+    let ts = &row["timestamp"];
+    ts.as_u64()
+        .or_else(|| ts.as_str().and_then(parse_iso8601_millis))
+}
+
 pub(super) fn parse_iso8601_millis(text: &str) -> Option<u64> {
     text.parse::<jiff::Timestamp>()
         .ok()?
@@ -398,16 +537,19 @@ fn field(entry: &Value, key: &str) -> Option<String> {
 }
 
 pub(super) fn message_text(message: &Value) -> Option<&str> {
+    message_texts(message).next()
+}
+
+fn message_texts(message: &Value) -> impl DoubleEndedIterator<Item = &str> {
     let content = &message["content"];
-    content.as_str().or_else(|| {
-        content.as_array()?.iter().find_map(|block| {
-            if block["type"] == "text" {
-                block["text"].as_str()
-            } else {
-                None
-            }
-        })
-    })
+    content.as_str().into_iter().chain(
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str()),
+    )
 }
 
 fn has_tool_result_block(message: &Value) -> bool {
@@ -455,10 +597,23 @@ fn in_main_session(entry: &Value) -> bool {
     entry["isSidechain"] != true && entry["teamName"].as_str().is_none_or(str::is_empty)
 }
 
+fn queued_prompt(row: &Value) -> Option<&Value> {
+    let attachment = &row["attachment"];
+    let prompt = &attachment["prompt"];
+    (row["type"] == "attachment"
+        && attachment["type"] == "queued_command"
+        && attachment["isMeta"] != true
+        && attachment["forwardedIntent"]["lineage"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        && (prompt.is_string() || prompt.is_array()))
+    .then_some(prompt)
+}
+
 fn conversation(entry: &Value, mode: ChainMode) -> bool {
     // Compact summaries are intentionally visible because compact_boundary
     // severs earlier parentUuid links and the summary carries prior context.
-    matches!(entry["type"].as_str(), Some("user" | "assistant"))
+    (matches!(entry["type"].as_str(), Some("user" | "assistant")) || queued_prompt(entry).is_some())
         && (mode == ChainMode::Subagent || in_main_session(entry))
         && entry["isMeta"] != true
         && entry["isVisibleInTranscriptOnly"] != true
@@ -523,27 +678,38 @@ pub(super) fn message(
     session_id: &str,
     mode: ChainMode,
     subagent_parent: Option<&SubagentParent>,
+    include_system_messages: bool,
 ) -> Option<SessionMessage> {
-    if !conversation(&entry, mode) {
-        return None;
-    }
+    let kind = match entry["type"].as_str() {
+        Some("system")
+            if include_system_messages
+                && entry["isMeta"] != true
+                && entry["isVisibleInTranscriptOnly"] != true
+                && (mode == ChainMode::Subagent || in_main_session(&entry)) =>
+        {
+            SessionMessageKind::System
+        }
+        Some("user") if conversation(&entry, mode) => SessionMessageKind::User,
+        Some("assistant") if conversation(&entry, mode) => SessionMessageKind::Assistant,
+        _ => return None,
+    };
     let parent_tool_use_id = subagent_parent
         .and_then(|parent| parent.parent_tool_use_id.clone())
         .or_else(|| field(&entry, "parentToolUseId"));
     let parent_agent_id = subagent_parent.and_then(|parent| parent.parent_agent_id.clone());
     Some(SessionMessage {
-        kind: if entry["type"] == "user" {
-            SessionMessageKind::User
-        } else {
-            SessionMessageKind::Assistant
-        },
+        kind,
         session_id: session_id.to_owned(),
         uuid: field(&entry, "uuid")?,
         parent_uuid: field(&entry, "parentUuid"),
         timestamp: field(&entry, "timestamp"),
         parent_tool_use_id,
         parent_agent_id,
-        message: entry["message"].take(),
+        message: if kind == SessionMessageKind::System && entry.get("message").is_none() {
+            entry
+        } else {
+            entry["message"].take()
+        },
     })
 }
 
@@ -580,13 +746,13 @@ fn collect_chain_entry(
     if !row.is_object() {
         return Err(Error::Protocol("invalid stored transcript entry"));
     }
-    if let Some(id) = row["uuid"].as_str()
+    if row["uuid"].is_string()
         && matches!(
             row["type"].as_str(),
             Some("user" | "assistant" | "system" | "progress" | "attachment")
         )
     {
-        positions.insert(id.to_ascii_lowercase(), entries.len());
+        index_entry(&row, entries.len(), positions);
         entries.push(row);
     } else if mode == ChainMode::Fork
         && row["type"] == "content-replacement"
@@ -595,6 +761,62 @@ fn collect_chain_entry(
         entries.push(row);
     }
     Ok(())
+}
+
+fn index_entry(row: &Value, index: usize, positions: &mut HashMap<String, usize>) {
+    if let Some(uuid) = row["uuid"].as_str() {
+        positions.insert(uuid.to_ascii_lowercase(), index);
+    }
+    // A queued prompt can be addressed by either ID. A real message with
+    // that ID takes precedence over an attachment alias.
+    if row["type"] == "attachment"
+        && row["attachment"]["type"] == "queued_command"
+        && let Some(id) = field(&row["attachment"], "source_uuid")
+    {
+        positions.entry(id.to_ascii_lowercase()).or_insert(index);
+    }
+}
+
+// A mirror can fill a missing parent after writing its descendants. Move
+// such parents immediately before their first child, preserving the on-disk
+// order of competing leaves and siblings. active_path still checks cycles.
+fn restore_parent_order(
+    entries: &mut Vec<Value>,
+    positions: &mut HashMap<String, usize>,
+) -> Option<Vec<usize>> {
+    if !entries
+        .iter()
+        .enumerate()
+        .any(|(i, row)| lookup(positions, &row["parentUuid"]).is_some_and(|parent| parent > i))
+    {
+        return None;
+    }
+    let mut ordered = Vec::with_capacity(entries.len());
+    let mut physical = Vec::with_capacity(entries.len());
+    let mut pending = Vec::new();
+    for i in 0..entries.len() {
+        let mut cursor = Some(i);
+        while let Some(index) = cursor {
+            let row = entries[index].take();
+            if row.is_null() {
+                break;
+            }
+            cursor = lookup(positions, &row["parentUuid"]);
+            pending.push((index, row));
+        }
+        while let Some((index, row)) = pending.pop() {
+            physical.push(index);
+            ordered.push(row);
+        }
+    }
+    positions.clear();
+    for (i, row) in ordered.iter().enumerate() {
+        if row["type"] != "content-replacement" {
+            index_entry(row, i, positions);
+        }
+    }
+    *entries = ordered;
+    Some(physical)
 }
 
 fn compact_boundary(row: &Value) -> bool {
@@ -616,28 +838,50 @@ fn lookup(positions: &HashMap<String, usize>, id: &Value) -> Option<usize> {
     positions.get(&id.as_str()?.to_ascii_lowercase()).copied()
 }
 
+fn command(row: &Value) -> Option<(&str, &str)> {
+    message_texts(row.get("message").unwrap_or(row))
+        .rev()
+        .find_map(|text| {
+            let (_, name) = text.split_once("<command-name>")?;
+            let (name, _) = name.split_once("</command-name>")?;
+            let args = text
+                .split_once("<command-args>")
+                .and_then(|(_, s)| s.rsplit_once("</command-args>"))
+                .map_or("", |(s, _)| s.trim());
+            Some((name.trim(), args))
+        })
+}
+
 fn is_compact_output(entries: &[Value], index: usize) -> bool {
-    index > 0 && {
-        let previous = &entries[index - 1];
-        message_text(previous.get("message").unwrap_or(previous))
-            .is_some_and(|text| text.contains("<command-name>/compact</command-name>"))
-    }
+    index > 0 && matches!(command(&entries[index - 1]), Some(("/compact", _)))
 }
 
 // A manual /compact can finish by restoring the active skills and goal.
 // Stop at the first unrelated row so the following turn stays out of the fork.
 fn include_compact_attachments(entries: &mut [Value], leaf: usize, selected: &mut HashSet<usize>) {
+    let mut end = leaf + 1;
+    while let Some(row) = entries.get(end)
+        && in_main_session(row)
+        && row["parentUuid"] == entries[end - 1]["uuid"]
+        && (row["type"] == "attachment" || row["pluginRow"]["name"] == "state:kept")
+    {
+        end += 1;
+    }
+    // The next /goal can write its status before the command itself.
+    if entries[end - 1]["attachment"]["type"] == "goal_status"
+        && let Some(("/goal", args)) = entries[end..]
+            .iter()
+            .take(2)
+            .filter(|row| in_main_session(row))
+            .find_map(command)
+        && !args.is_empty()
+    {
+        end -= 1;
+    }
     let mut parent = leaf;
-    for i in leaf + 1..entries.len() {
-        let row = &entries[i];
-        if !in_main_session(row)
-            || row["parentUuid"] != entries[i - 1]["uuid"]
-            || (row["type"] != "attachment" && row["pluginRow"]["name"] != "state:kept")
-        {
-            break;
-        }
+    for i in leaf + 1..end {
         if matches!(
-            row["attachment"]["type"].as_str(),
+            entries[i]["attachment"]["type"].as_str(),
             Some("invoked_skills" | "command_permissions" | "goal_status")
         ) {
             entries[i]["parentUuid"] = entries[parent]["uuid"].clone();
@@ -653,26 +897,15 @@ fn fork_cutoff(
     id: Uuid,
 ) -> Result<Option<usize>> {
     let id = id.to_string();
-    let idx = positions
-        .get(&id)
-        .copied()
-        .or_else(|| {
-            entries.iter().position(|row| {
-                row["type"] == "attachment"
-                    && row["attachment"]["type"] == "queued_command"
-                    && row["attachment"]["source_uuid"]
-                        .as_str()
-                        .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&id))
-            })
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "target message not found in session",
-            )
-        })?;
+    let idx = positions.get(&id).copied().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "target message not found in session",
+        )
+    })?;
     if in_main_session(&entries[idx]) {
-        if conversation(&entries[idx], ChainMode::Fork) || is_compact_output(entries, idx) {
+        let visible = conversation(&entries[idx], ChainMode::Fork);
+        if (visible && entries[idx]["type"] != "attachment") || is_compact_output(entries, idx) {
             return Ok(Some(idx));
         }
         // A boundary and its summary form an indivisible unit. A queued
@@ -696,6 +929,9 @@ fn fork_cutoff(
             if matches!(row["type"].as_str(), Some("user" | "assistant")) {
                 break;
             }
+        }
+        if visible {
+            return Ok(Some(idx));
         }
     }
     Err(Error::InvalidOption(
@@ -796,10 +1032,11 @@ fn relink_fork(
 
 fn build_chain(
     mut entries: Vec<Value>,
-    positions: HashMap<String, usize>,
+    mut positions: HashMap<String, usize>,
     cutoff: Option<Uuid>,
     mode: ChainMode,
 ) -> Result<Vec<Value>> {
+    let physical = restore_parent_order(&mut entries, &mut positions);
     let leaf = if let Some(id) = cutoff {
         let Some(idx) = fork_cutoff(&entries, &positions, id)? else {
             // Cutting before an initial compaction yields an empty fork.
@@ -880,7 +1117,7 @@ fn build_chain(
     if let Some((_, kept)) = &replay {
         selected.extend(kept);
     }
-    add_parallel_tools(&mut entries[..length], &mut selected, mode);
+    add_parallel_tools(&mut entries[..length], &positions, &mut selected, mode);
     if let Some((_, kept)) = &mut replay {
         // A row can occur in both the active path and a replay list, or
         // repeatedly in a list. Emit it only at the first replay position.
@@ -895,14 +1132,46 @@ fn build_chain(
     }
     if mode == ChainMode::Fork {
         relink_fork(&mut entries, &positions, &order)?;
+        // Selecting the logical path must not reorder the underlying log,
+        // including sibling calls written before their assistant parent.
+        if let Some(physical) = physical {
+            order.sort_unstable_by_key(|&i| physical[i]);
+        }
+    } else {
+        order_parallel_calls(&entries, &mut order);
     }
     let mut chain = Vec::new();
+    let mut prompt_ids = HashMap::<String, String>::new();
     for index in order {
-        let row = entries[index].take();
+        let mut row = entries[index].take();
         // Keep traversing hidden parents for continuity, but never copy team
         // or subagent data into a fork that will resume as a main session.
         if row["type"] == "progress" || (mode != ChainMode::Subagent && !in_main_session(&row)) {
             continue;
+        }
+        if mode != ChainMode::Fork {
+            // Keep the attachment intact for CLI resume, but expose the
+            // original prompt UUID and its children as one continuous history.
+            if !prompt_ids.is_empty()
+                && let Some(parent) = row["parentUuid"].as_str()
+                && let Some(id) = prompt_ids.get(&parent.to_ascii_lowercase())
+            {
+                row["parentUuid"] = Value::String(id.clone());
+            }
+            if queued_prompt(&row).is_some() && conversation(&row, mode) {
+                if let Some(id) = field(&row["attachment"], "source_uuid") {
+                    if positions.get(&id.to_ascii_lowercase()) != Some(&index) {
+                        continue;
+                    }
+                    if let Some(uuid) = row["uuid"].as_str() {
+                        prompt_ids.insert(uuid.to_ascii_lowercase(), id.clone());
+                    }
+                    row["uuid"] = Value::String(id);
+                }
+                row["type"] = json!("user");
+                row["message"] =
+                    json!({"role":"user","content":row["attachment"]["prompt"].take()});
+            }
         }
         if matches!(row["type"].as_str(), Some("user" | "assistant")) && !row["message"].is_object()
         {
@@ -913,9 +1182,44 @@ fn build_chain(
     Ok(chain)
 }
 
+// Order parallel calls by emission time for display only. The file order of
+// unrelated messages, undated calls and equal timestamps remains unchanged.
+fn order_parallel_calls(entries: &[Value], order: &mut [usize]) {
+    let mut calls = HashMap::<_, Vec<_>>::new();
+    for (slot, &index) in order.iter().enumerate() {
+        let row = &entries[index];
+        if row["type"] == "assistant"
+            && let Some(id) = row["message"]["id"].as_str()
+            && row["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+            && let Some(time) = row["timestamp"]
+                .as_u64()
+                .or_else(|| row["timestamp"].as_str().and_then(parse_iso8601_millis))
+        {
+            calls.entry(id).or_default().push((slot, time));
+        }
+    }
+    for group in calls.values().filter(|group| group.len() > 1) {
+        let mut by_time = group
+            .iter()
+            .map(|&(slot, time)| (time, order[slot]))
+            .collect::<Vec<_>>();
+        by_time.sort_by_key(|&(time, _)| time);
+        for (&(slot, _), (_, index)) in group.iter().zip(by_time) {
+            order[slot] = index;
+        }
+    }
+}
+
 // The CLI can store multiple assistant entries with the same API message ID,
 // followed by sibling tool results. Only recover results from the selected calls.
-fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode: ChainMode) {
+fn add_parallel_tools(
+    entries: &mut [Value],
+    positions: &HashMap<String, usize>,
+    selected: &mut HashSet<usize>,
+    mode: ChainMode,
+) {
     let assistant_ids: HashSet<_> = selected
         .iter()
         .filter_map(|&i| {
@@ -927,7 +1231,7 @@ fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode
             }
         })
         .collect();
-    let mut tools = HashSet::new();
+    let mut tools = HashMap::new();
     for (i, row) in entries.iter().enumerate() {
         if !conversation(row, mode) || row["type"] != "assistant" {
             continue;
@@ -945,7 +1249,7 @@ fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode
                 && let Some(id) = block["id"].as_str()
             {
                 selected.insert(i);
-                tools.insert(id.to_owned());
+                tools.insert(id.to_owned(), (i, None));
             }
         }
     }
@@ -958,6 +1262,31 @@ fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode
         {
             for id in result_ids(row) {
                 tools.remove(id);
+            }
+        }
+    }
+    // Prefer a direct child of this response to a stray result with the
+    // same call ID. Only use the latter when no direct answer was recorded.
+    if tools.is_empty() {
+        return;
+    }
+    for (i, row) in entries.iter().enumerate() {
+        if row["type"] != "user" || !conversation(row, mode) || selected.contains(&i) {
+            continue;
+        }
+        let Some(parent) = lookup(positions, &row["parentUuid"]).filter(|&p| p < entries.len())
+        else {
+            continue;
+        };
+        for id in result_ids(row) {
+            if let Some((owner, preferred)) = tools.get_mut(id)
+                && preferred.is_none()
+                && (parent == *owner
+                    || (entries[parent]["type"] == "assistant"
+                        && entries[*owner]["message"]["id"].is_string()
+                        && entries[parent]["message"]["id"] == entries[*owner]["message"]["id"]))
+            {
+                *preferred = Some(i);
             }
         }
     }
@@ -976,9 +1305,12 @@ fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode
             // answered on the selected branch. Only recover missing blocks.
             blocks.retain(|block| {
                 block["type"] == "tool_result"
-                    && block["tool_use_id"]
-                        .as_str()
-                        .is_some_and(|id| tools.remove(id))
+                    && block["tool_use_id"].as_str().is_some_and(|id| {
+                        tools
+                            .get(id)
+                            .is_some_and(|(_, preferred)| preferred.is_none_or(|p| p == i))
+                            && tools.remove(id).is_some()
+                    })
             });
             if !blocks.is_empty() {
                 selected.insert(i);
@@ -1035,21 +1367,25 @@ fn remap_compact_metadata(entry: &mut Value, remapped: &HashMap<String, String>)
     Ok(())
 }
 
+pub(super) fn timestamp_now() -> Result<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Protocol("storage clock predates Unix epoch"))?;
+    jiff::Timestamp::from_duration(
+        jiff::SignedDuration::try_from(now)
+            .map_err(|_| Error::Protocol("storage timestamp outside supported range"))?,
+    )
+    .map_err(|_| Error::Protocol("storage timestamp outside supported range"))
+    .map(|timestamp| timestamp.to_string())
+}
+
 pub(super) fn build_fork_entries(
     chain: Vec<Value>,
     source: &str,
     id: &str,
     title: Option<String>,
 ) -> Result<Vec<Value>> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Protocol("storage clock predates Unix epoch"))?;
-    let timestamp = jiff::Timestamp::from_duration(
-        jiff::SignedDuration::try_from(now)
-            .map_err(|_| Error::Protocol("storage timestamp outside supported range"))?,
-    )
-    .map_err(|_| Error::Protocol("storage timestamp outside supported range"))?
-    .to_string();
+    let timestamp = timestamp_now()?;
     let mut out = Vec::with_capacity(chain.len() + usize::from(title.is_some()));
     // A boundary refers forward to its summary and backward to the rows it
     // keeps. Allocate every UUID before rewriting either direction.
@@ -1075,6 +1411,11 @@ pub(super) fn build_fork_entries(
             field(&entry, "uuid").ok_or(Error::Protocol("missing session message UUID"))?;
         let uuid = map_id(&original).ok_or(Error::Protocol("missing session message UUID"))?;
         let parent = entry["parentUuid"].as_str().and_then(map_id);
+        if entry["attachment"]["type"] == "queued_command"
+            && let Some(mapped) = entry["attachment"]["source_uuid"].as_str().and_then(map_id)
+        {
+            entry["attachment"]["source_uuid"] = Value::String(mapped.clone());
+        }
         remap_compact_metadata(&mut entry, &remapped)?;
         let object = entry
             .as_object_mut()

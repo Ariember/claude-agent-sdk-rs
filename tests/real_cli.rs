@@ -98,6 +98,15 @@ async fn handshake_and_controls() -> TestResult {
     client.set_max_thinking_tokens(Some(2048)).await?;
     client.set_max_thinking_tokens(None).await?;
     assert!(client.get_context_usage().await?["categories"].is_array());
+    client
+        .set_thinking_display(Some(claude_agent_sdk::ThinkingDisplay::Omitted))
+        .await?;
+    client.set_thinking_display(None).await?;
+    let usage = client
+        .get_context_usage_typed(Some(claude_agent_sdk::ContextUsageDetail::Summary))
+        .await?;
+    assert!(!usage.categories.is_empty());
+    assert!(usage.max_tokens > 0);
     client.stop_task("no-such-task").await?;
     assert!(!client.preview_rewind_files("missing").await?.can_rewind);
     assert!(matches!(

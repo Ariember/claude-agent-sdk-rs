@@ -1,6 +1,8 @@
 //! Strongly typed hook input payloads matching the Claude Code 2.1.358 and
 //! official Claude Agent SDK hook input protocol.
 
+use std::borrow::Cow;
+
 use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -8,7 +10,7 @@ use serde_json::{Map, Value};
 use super::permissions::{
     PermissionSuggestion, PermissionUpdate, parse_permission_suggestions, parse_permission_updates,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, message::string_enum};
 
 /// Base fields shared across Claude Code hook input payloads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -276,11 +278,42 @@ pub struct PostToolUseFailureHookInput {
     pub extra: Map<String, Value>,
 }
 
+/// One completed call in a `PostToolBatch` hook. The input can be absent in
+/// legacy batch results. An explicit JSON null is distinct from absence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostToolBatchToolCall {
+    pub tool_name: String,
+    pub tool_use_id: String,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_input: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_response: Option<Value>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+fn present_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// Payload for `PostToolBatch` hooks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PostToolBatchHookInput {
     #[serde(flatten)]
     pub common: HookCommonInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<PostToolBatchToolCall>>,
+    /// Legacy wire field. Use [`Self::tool_calls()`] to read either format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_results: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +322,25 @@ pub struct PostToolBatchHookInput {
     pub agent_type: Option<String>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
+}
+
+impl PostToolBatchHookInput {
+    /// Prefer the current `tool_calls` list, even if empty. When only
+    /// `batch_results` is present, parse its entries into the same typed form.
+    /// Both fields retain their original wire names on serialization.
+    pub fn tool_calls(&self) -> Result<Cow<'_, [PostToolBatchToolCall]>> {
+        if let Some(calls) = &self.tool_calls {
+            return Ok(Cow::Borrowed(calls));
+        }
+        self.batch_results
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(PostToolBatchToolCall::deserialize)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(Cow::Owned)
+            .map_err(|_| Error::Protocol("invalid PostToolBatch batch_results entry"))
+    }
 }
 
 /// Payload for `PermissionRequest` hooks.
@@ -449,15 +501,59 @@ pub struct StopFailureHookInput {
     pub extra: Map<String, Value>,
 }
 
+string_enum! {
+    /// Who ended the main turn.
+    pub enum InterruptSource {
+        User => "user",
+        Session => "session",
+        System => "system",
+    }
+}
+
+string_enum! {
+    /// What ended the main turn.
+    pub enum InterruptReason {
+        Stop => "stop",
+        PermissionDenied => "permission_denied",
+        Rewind => "rewind",
+        OtherReason => "other",
+    }
+}
+
+string_enum! {
+    /// How an interrupt reached the session.
+    pub enum InterruptVia {
+        Terminal => "terminal",
+        Client => "client",
+    }
+}
+
 /// Payload for `Interrupt` hooks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterruptHookInput {
     #[serde(flatten)]
     pub common: HookCommonInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<InterruptSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<InterruptReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<InterruptVia>,
+    /// Legacy wire field. Use [`Self::source()`] to read either format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_source: Option<String>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
+}
+
+impl InterruptHookInput {
+    /// Prefer `source` when a peer includes both spellings.
+    pub fn source(&self) -> Option<&str> {
+        self.source
+            .as_ref()
+            .map(InterruptSource::as_str)
+            .or(self.interrupt_source.as_deref())
+    }
 }
 
 /// Payload for `Notification` hooks.

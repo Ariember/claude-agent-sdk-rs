@@ -76,10 +76,13 @@ macro_rules! string_enum {
     };
 }
 
+pub(crate) use string_enum;
+
 mod events;
 mod system;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use std::fmt;
 
@@ -89,6 +92,7 @@ use serde_json::{Map, Value};
 
 pub use events::*;
 pub use system::*;
+pub use usage::*;
 
 /// Top-level message frame emitted by the Claude Code CLI stream protocol.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -385,6 +389,14 @@ pub struct ResultMessage {
     )]
     pub model_usage: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Box<MessageOrigin>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<TerminalReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_error_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_message_uuids: Option<Vec<String>>,
@@ -418,6 +430,14 @@ pub enum ContentBlock {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// Executed by the API. The host must not send a tool result for this call.
+    ServerToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
     /// Tool execution result block (`type = "tool_result"`).
     ToolResult {
         tool_use_id: String,
@@ -428,9 +448,22 @@ pub enum ContentBlock {
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
+    /// Preserve the specific result type and the tool's opaque response.
+    #[serde(untagged)]
+    ServerToolResult(ServerToolResultBlock),
     /// Unrecognized content block preserved verbatim.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerToolResultBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tool_use_id: String,
+    pub content: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl ContentBlock {
@@ -606,6 +639,25 @@ impl<'de> Deserialize<'de> for ContentBlock {
                     extra: raw.extra,
                 })
             }
+            "server_tool_use" => {
+                let raw: ToolUseBlockWire = payload(value).map_err(de::Error::custom)?;
+                Ok(Self::ServerToolUse {
+                    id: raw.id,
+                    name: raw.name,
+                    input: raw.input,
+                    extra: raw.extra,
+                })
+            }
+            "advisor_tool_result"
+            | "web_search_tool_result"
+            | "web_fetch_tool_result"
+            | "code_execution_tool_result"
+            | "bash_code_execution_tool_result"
+            | "text_editor_code_execution_tool_result"
+            | "tool_search_tool_result"
+            | "server_tool_result" => serde_json::from_value(value)
+                .map(Self::ServerToolResult)
+                .map_err(de::Error::custom),
             "tool_use" => {
                 let raw: ToolUseBlockWire = payload(value).map_err(de::Error::custom)?;
                 Ok(Self::ToolUse {

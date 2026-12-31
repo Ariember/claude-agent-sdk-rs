@@ -32,7 +32,7 @@ pub enum AgentMcpServer {
 /// A custom agent definition sent in the initialize request. Omitted tool
 /// lists inherit the CLI defaults, while an empty list requests no tools.
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentDefinition {
     pub description: String,
     pub prompt: String,
@@ -52,6 +52,22 @@ pub struct AgentDefinition {
     pub initial_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// Lower the inherited subagent compaction threshold, in tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    /// Omit user and project instructions, leaving managed policy in force.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omit_claude_md: Option<bool>,
+    /// Comma-separated names of up to four background observers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer_message: Option<String>,
+    #[serde(
+        rename = "criticalSystemReminder_EXPERIMENTAL",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub critical_system_reminder_experimental: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +93,28 @@ impl AgentDefinition {
         }
         if self.max_turns == Some(0) {
             return Err(Error::InvalidOption("agent max_turns must be positive"));
+        }
+        if self
+            .auto_compact_window
+            .is_some_and(|v| !(1..=9_007_199_254_740_991).contains(&v))
+        {
+            return Err(Error::InvalidOption("invalid agent compaction window"));
+        }
+        if matches!(self.effort, Some(Effort::Numeric(n)) if n.unsigned_abs() > 9_007_199_254_740_991)
+        {
+            return Err(Error::InvalidOption(
+                "agent effort exceeds safe integer range",
+            ));
+        }
+        if let Some(names) = &self.observer {
+            for (index, name) in names.split(',').enumerate() {
+                if index >= 4 {
+                    return Err(Error::InvalidOption(
+                        "at most four agent observers are supported",
+                    ));
+                }
+                crate::options::validate_agent_name(name.trim())?;
+            }
         }
         if self.model.as_ref().is_some_and(|m| m.trim().is_empty())
             || self

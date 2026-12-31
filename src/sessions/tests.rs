@@ -297,6 +297,89 @@ fn large_transcript_reads_head_and_tail_metadata() {
     assert_eq!(info.git_branch.as_deref(), Some("release/v2"));
 }
 
+#[tokio::test]
+async fn first_real_text_block_titles_local_and_external_sessions() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = SessionStore::new(tmp.path());
+    let key = SessionKey::new(tmp.path(), SID_A).unwrap();
+    let mut row = user_entry(MSG_1, None, SID_A, "");
+    row["message"]["content"] = json!([
+        {"type":"text","text":"<ide_selection>context</ide_selection>"},
+        {"type":"text","text":"review my patch"},
+        {"type":"text","text":"more details"}
+    ]);
+    let rows = [row];
+    write_jsonl(&local.projects_dir().join(&key.project_key), SID_A, &rows);
+    let backend = Arc::new(InMemorySessionStore::new());
+    backend.append(&key, &rows).await.unwrap();
+    let remote = ExternalSessionManager::new(backend);
+    let summaries = remote.list_sessions(SessionQuery::default()).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    for info in [
+        local.get_session_info(SID_A, None).unwrap().unwrap(),
+        summaries.into_iter().next().unwrap(),
+        remote.get_session_info(SID_A, None).await.unwrap().unwrap(),
+    ] {
+        assert_eq!(info.first_prompt.as_deref(), Some("review my patch"));
+        assert_eq!(info.summary, "review my patch");
+    }
+}
+
+#[tokio::test]
+async fn importing_a_missing_parent_keeps_later_descendants_in_history_and_forks() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = SessionStore::new(tmp.path());
+    let key = SessionKey::new(tmp.path(), SID_A).unwrap();
+    let rows = [
+        user_entry(MSG_1, None, SID_A, "first"),
+        assistant_entry(MSG_2, Some(MSG_1), SID_A, "missing"),
+        user_entry(MSG_3, Some(MSG_2), SID_A, "next"),
+        assistant_entry(MSG_4, Some(MSG_3), SID_A, "last"),
+    ];
+    write_jsonl(&local.projects_dir().join(&key.project_key), SID_A, &rows);
+    let backend = Arc::new(InMemorySessionStore::new());
+    backend.append(&key, &rows[..1]).await.unwrap();
+    backend.append(&key, &rows[2..]).await.unwrap();
+    let imported = local
+        .import_session_to_store(SID_A, backend.as_ref(), ImportSessionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(imported.entries, rows.len());
+    assert!(imported.skipped_sidecars.is_empty());
+    let stored = backend.load(&key).await.unwrap().unwrap();
+    assert_eq!(stored.len(), 4);
+    assert_eq!(stored[3]["uuid"], MSG_2);
+    let remote = ExternalSessionManager::new(backend);
+    let fork = remote
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .await
+        .unwrap();
+    let cut = remote
+        .fork_session(SID_A, ForkSessionOptions::default().up_to_message_id(MSG_3))
+        .await
+        .unwrap();
+    for (id, count) in [(SID_A, 4), (&fork.session_id, 4), (&cut.session_id, 3)] {
+        let messages = remote
+            .get_session_messages(id, SessionQuery::default())
+            .await
+            .unwrap();
+        let texts = messages
+            .iter()
+            .filter_map(SessionMessage::text)
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["first", "missing", "next", "last"][..count]);
+        assert!(
+            messages
+                .windows(2)
+                .all(|pair| pair[1].parent_uuid.as_ref() == Some(&pair[0].uuid))
+        );
+    }
+}
+
 #[test]
 fn get_session_messages_reconstructs_active_branch_and_filters_noise() {
     let tmp = TempDir::new().unwrap();
@@ -823,6 +906,54 @@ async fn compact_fork_remaps_kept_rows_and_replacements_on_disk_and_in_store() {
 }
 
 #[test]
+fn queued_prompts_are_visible_and_cut_by_original_or_attachment_uuid() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("queued");
+    for prompt in [json!("queued"), json!([{"type":"text","text":"queued"}])] {
+        write_jsonl(
+            &project,
+            SID_A,
+            &[
+                user_entry(MSG_1, None, SID_A, "first"),
+                json!({"type":"attachment","uuid":MSG_2,"parentUuid":MSG_1,
+                    "attachment":{"type":"queued_command","source_uuid":MSG_3,"prompt":prompt}}),
+                assistant_entry(MSG_4, Some(MSG_2), SID_A, "last"),
+            ],
+        );
+        let history = store
+            .get_session_messages(SID_A, SessionQuery::default())
+            .unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(),
+            [MSG_1, MSG_3, MSG_4]
+        );
+        assert_eq!(history[1].kind, SessionMessageKind::User);
+        assert_eq!(history[1].message, json!({"role":"user","content":prompt}));
+        assert_eq!(history[2].parent_uuid.as_deref(), Some(MSG_3));
+        for cutoff in [MSG_2, MSG_3] {
+            let fork = store
+                .fork_session(
+                    SID_A,
+                    ForkSessionOptions::default().up_to_message_id(cutoff),
+                )
+                .unwrap();
+            let messages = store
+                .get_session_messages(&fork.session_id, SessionQuery::default())
+                .unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter_map(SessionMessage::text)
+                    .collect::<Vec<_>>(),
+                ["first", "queued"]
+            );
+            assert_eq!(messages[1].parent_uuid.as_ref(), Some(&messages[0].uuid));
+        }
+    }
+}
+
+#[test]
 fn compact_cutoffs_before_at_and_after_summary_respect_replay_order() {
     let tmp = TempDir::new().unwrap();
     let store = SessionStore::new(tmp.path());
@@ -982,6 +1113,46 @@ fn compact_command_cutoff_keeps_restored_state_without_the_next_turn() {
     assert_eq!(rows[3]["attachment"]["type"], "goal_status");
     assert_eq!(rows[3]["parentUuid"], rows[2]["uuid"]);
     assert_eq!(rows[4]["customTitle"], "next turn (fork)");
+}
+
+#[test]
+fn compact_cutoff_leaves_a_new_goal_in_its_own_turn() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("compact");
+    for (args, expect_goal) in [("new goal", false), ("", true)] {
+        write_jsonl(
+            &project,
+            SID_A,
+            &[
+                user_entry(MSG_1, None, SID_A, "<command-name>/compact</command-name>"),
+                user_entry(
+                    MSG_2,
+                    Some(MSG_1),
+                    SID_A,
+                    "<local-command-stdout>Compacted</local-command-stdout>",
+                ),
+                json!({"type":"attachment","uuid":MSG_3,"parentUuid":MSG_2,
+                "attachment":{"type":"invoked_skills"}}),
+                json!({"type":"attachment","uuid":MSG_4,"parentUuid":MSG_3,
+                "attachment":{"type":"goal_status"}}),
+                user_entry(
+                    MSG_5,
+                    Some(MSG_4),
+                    SID_A,
+                    &format!(
+                        "<command-name>/goal</command-name>\n<command-args>{args}</command-args>"
+                    ),
+                ),
+            ],
+        );
+        let fork = store
+            .fork_session(SID_A, ForkSessionOptions::default().up_to_message_id(MSG_2))
+            .unwrap();
+        let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+        assert!(jsonl.contains("invoked_skills"));
+        assert_eq!(jsonl.contains("goal_status"), expect_goal);
+    }
 }
 
 #[test]
@@ -1152,6 +1323,73 @@ fn parallel_tool_messages_survive_history_and_fork() {
     assert_eq!(copied[4].parent_uuid, Some(copied[2].uuid.clone()));
     for (msg, original) in copied.iter().zip(messages) {
         assert_eq!(msg.message, original.message);
+    }
+}
+
+#[test]
+fn history_and_fork_prefer_direct_parallel_results_and_order_calls_by_time() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("parallel");
+    let call = |id, tool, second| {
+        json!({"type":"assistant","uuid":id,"parentUuid":MSG_1,
+            "timestamp":format!("2026-03-15T10:00:0{second}.000Z"),
+            "message":{"role":"assistant","id":"shared","content":[{"type":"tool_use","id":tool}]}})
+    };
+    let result = |id, parent, tool, content| {
+        json!({"type":"user","uuid":id,"parentUuid":parent,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":tool,"content":content}]}})
+    };
+    let mut rows = [
+        user_entry(MSG_1, None, SID_A, "run"),
+        call(MSG_2, "a0", 1),
+        call(MSG_3, "a2", 3),
+        call(MSG_4, "a1", 2),
+        result(MSG_5, MSG_1, "a1", "stale"),
+        result(MSG_6, MSG_4, "a1", "direct"),
+        result("b", MSG_3, "a2", "other"),
+        result("c", MSG_2, "a0", "main"),
+        assistant_entry("d", Some("c"), SID_A, "done"),
+    ];
+    for chained in [false, true] {
+        // Some CLI versions chain the blocks of one response even when the
+        // file records a later block before its parent.
+        if chained {
+            rows[2]["parentUuid"] = json!(MSG_4);
+            rows[3]["parentUuid"] = json!(MSG_2);
+        }
+        write_jsonl(&project, SID_A, &rows);
+        let fork = store
+            .fork_session(SID_A, ForkSessionOptions::default())
+            .unwrap();
+        for id in [SID_A, &fork.session_id] {
+            let messages = store
+                .get_session_messages(id, SessionQuery::default())
+                .unwrap();
+            assert_eq!(messages.len(), 8);
+            let blocks = messages
+                .iter()
+                .map(|m| &m.message["content"][0])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter_map(|b| b["id"].as_str())
+                    .collect::<Vec<_>>(),
+                ["a0", "a1", "a2"]
+            );
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter_map(|b| b["content"].as_str())
+                    .collect::<Vec<_>>(),
+                ["direct", "other", "main"]
+            );
+        }
+        let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+        assert!(!jsonl.contains("stale"));
+        assert!(jsonl.find(r#""id":"a2""#).unwrap() < jsonl.find(r#""id":"a1""#).unwrap());
+        rows.swap(4, 5);
     }
 }
 

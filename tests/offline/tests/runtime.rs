@@ -267,6 +267,16 @@ fn local_cli(dir: &tempfile::TempDir) -> claude_agent_sdk::ClaudeOptionsBuilder 
 #[tokio::test]
 #[ignore = "requires the installed CLI and uses only local stdio fixtures"]
 async fn prewarm_with_startup_servers_and_live_settings() -> TestResult {
+    startup_servers(claude_agent_sdk::McpServersDelivery::File).await
+}
+
+#[tokio::test]
+#[ignore = "requires the installed CLI and uses only local stdio fixtures"]
+async fn prewarm_with_initialize_servers() -> TestResult {
+    startup_servers(claude_agent_sdk::McpServersDelivery::Initialize).await
+}
+
+async fn startup_servers(delivery: claude_agent_sdk::McpServersDelivery) -> TestResult {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("mcp config.json");
     let mock = env!("CARGO_BIN_EXE_mock-claude");
@@ -275,6 +285,7 @@ async fn prewarm_with_startup_servers_and_live_settings() -> TestResult {
         json!({"mcpServers":{"file":{"command":mock,"args":["--mcp-stdio"]}}}).to_string(),
     )?;
     let options = local_cli(&dir)
+        .mcp_servers_delivery(delivery)
         .mcp_config_file(config)
         .external_mcp_server(
             "external",
@@ -282,7 +293,9 @@ async fn prewarm_with_startup_servers_and_live_settings() -> TestResult {
                 command: mock.into(),
                 args: vec!["--mcp-stdio".into()],
                 env: BTreeMap::new(),
-            },
+            }
+            .with_timeout(Duration::from_secs(15))
+            .with_always_load(true),
         )
         .sdk_mcp_server(McpServer::new("sdk", "1")?)
         .build();
@@ -290,6 +303,9 @@ async fn prewarm_with_startup_servers_and_live_settings() -> TestResult {
     let pid = warm.process_id();
     let client = warm.into_client();
     assert_eq!(pid, client.process_id());
+    if delivery == claude_agent_sdk::McpServersDelivery::Initialize {
+        assert_eq!(client.initialize_response()["mcp_servers_applied"], true);
+    }
     client
         .apply_flag_settings(json!({"effortLevel":"high"}))
         .await?;

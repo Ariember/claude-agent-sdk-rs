@@ -1,5 +1,6 @@
 mod extensions;
 mod launch;
+pub use launch::McpServersDelivery;
 pub(crate) use launch::Wait;
 mod sandbox;
 mod settings_file;
@@ -10,8 +11,10 @@ pub use sandbox::{
     SandboxAwsPair, SandboxCredentialDecode, SandboxCredentialEnvVarEntry,
     SandboxCredentialFileEntry, SandboxCredentialMode, SandboxCredentialsConfig,
     SandboxCredentialsPreset, SandboxExtractNoMatch, SandboxFilesystemConfig,
-    SandboxIgnoreViolations, SandboxNetworkConfig, SandboxRipgrep, SandboxRipgrepConfig,
-    SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy, SandboxTlsTerminateConfig,
+    SandboxIgnoreViolations, SandboxNetworkAccess, SandboxNetworkConfig, SandboxNetworkDeny,
+    SandboxNetworkException, SandboxNetworkPattern, SandboxNetworkYesLasts, SandboxRipgrep,
+    SandboxRipgrepConfig, SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy,
+    SandboxTlsTerminateConfig,
 };
 
 use std::{
@@ -70,7 +73,7 @@ pub enum PermissionPrompts {
     None,
 }
 
-/// Reasoning effort level for the session.
+/// Named session effort or an integer for a subagent definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
@@ -79,17 +82,20 @@ pub enum Effort {
     High,
     XHigh,
     Max,
+    #[serde(untagged)]
+    Numeric(i64),
 }
 
 impl Effort {
-    pub fn as_str(self) -> &'static str {
-        match self {
+    pub fn as_str(self) -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed(match self {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
-        }
+            Self::Numeric(n) => return n.to_string().into(),
+        })
     }
 }
 
@@ -108,6 +114,8 @@ pub enum ThinkingConfig {
 pub enum ThinkingDisplay {
     Summarized,
     Omitted,
+    /// Short titles, subject to the CLI's provider and model restrictions.
+    Highlights,
 }
 
 const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
@@ -421,6 +429,11 @@ impl ClaudeOptions {
                 "thinking budget_tokens must be positive",
             ));
         }
+        if matches!(self.effort, Some(Effort::Numeric(_))) {
+            return Err(Error::InvalidOption(
+                "numeric effort is only supported for agents",
+            ));
+        }
         if self.thinking_display.is_some() && self.thinking == Some(ThinkingConfig::Disabled) {
             return Err(Error::InvalidOption(
                 "thinking_display conflicts with disabled thinking",
@@ -554,7 +567,6 @@ impl ClaudeOptions {
                 "--permission-mode",
                 self.permission_mode.map(PermissionMode::as_str),
             ),
-            ("--effort", self.effort.map(Effort::as_str)),
             (
                 "--append-system-prompt",
                 self.append_system_prompt.as_deref(),
@@ -565,6 +577,9 @@ impl ClaudeOptions {
             if let Some(value) = value {
                 args.push(format!("{flag}={value}"));
             }
+        }
+        if let Some(effort) = self.effort {
+            args.push(format!("--effort={}", effort.as_str()));
         }
         match &self.system_prompt {
             Some(SystemPrompt::Text(text)) => args.push(format!("--system-prompt={text}")),
@@ -593,6 +608,7 @@ impl ClaudeOptions {
             args.push(match display {
                 ThinkingDisplay::Summarized => "--thinking-display=summarized".into(),
                 ThinkingDisplay::Omitted => "--thinking-display=omitted".into(),
+                ThinkingDisplay::Highlights => "--thinking-display=highlights".into(),
             });
         }
         if let Some(schema) = &self.json_schema {

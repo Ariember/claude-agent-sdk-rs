@@ -427,13 +427,16 @@ impl Transport {
         });
     }
 
-    pub async fn finished(&self) -> Result<()> {
+    /// Subscribe without retaining a writer or preventing shutdown on drop.
+    pub fn finished(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         let mut status = self.status.clone();
-        let outcome = status
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| Error::TaskFailed)?;
-        outcome.clone().ok_or(Error::TaskFailed)?
+        async move {
+            let outcome = status
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| Error::TaskFailed)?;
+            outcome.clone().ok_or(Error::TaskFailed)?
+        }
     }
 }
 

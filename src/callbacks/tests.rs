@@ -723,6 +723,80 @@ fn hook_input_roundtrips_every_known_event_with_common_and_extra_fields() {
 }
 
 #[test]
+fn hook_input_reads_current_and_legacy_batches_without_rewriting_them() {
+    let current = json!({"tool_name":"Read", "tool_use_id":"a","tool_input":{"file_path":"a"},
+        "tool_response":null,"extension":7});
+    let old = json!({"tool_name":"Write","tool_use_id":"b"});
+    for (fields, expected) in [
+        (json!({"tool_calls":[current]}), Some("a")),
+        (json!({"batch_results":[old]}), Some("b")),
+        (json!({"tool_calls":[],"batch_results":[old]}), None),
+    ] {
+        let mut raw = fields;
+        raw["hook_event_name"] = json!("PostToolBatch");
+        let hook = make_hook_request(raw.clone()).typed_input().unwrap();
+        assert_eq!(serde_json::to_value(&hook).unwrap(), raw);
+        let HookInput::PostToolBatch(batch) = hook else {
+            panic!("expected batch")
+        };
+        assert!(batch.extra.is_empty());
+        let calls = batch.tool_calls().unwrap();
+        assert_eq!(
+            calls.first().map(|call| call.tool_use_id.as_str()),
+            expected
+        );
+        if expected == Some("a") {
+            let call = &calls[0];
+            assert_eq!(call.tool_name, "Read");
+            assert_eq!(call.tool_input.as_ref().unwrap()["file_path"], "a");
+            assert_eq!(call.tool_response, Some(Value::Null));
+            assert_eq!(call.extra["extension"], 7);
+        }
+    }
+    let HookInput::PostToolBatch(invalid) = HookInput::try_from(json!({
+        "hook_event_name":"PostToolBatch","batch_results":[{"tool_name":"Read"}]
+    }))
+    .unwrap() else {
+        panic!("expected batch")
+    };
+    assert!(matches!(invalid.tool_calls(), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn hook_input_reads_interrupt_source_reason_and_channel() {
+    for (fields, expected) in [
+        (
+            json!({"source":"session","reason":"permission_denied","via":"client"}),
+            "session",
+        ),
+        (json!({"interrupt_source":"user"}), "user"),
+        (
+            json!({"source":"system","interrupt_source":"user"}),
+            "system",
+        ),
+        (
+            json!({"source":"future","reason":"future","via":"future"}),
+            "future",
+        ),
+    ] {
+        let mut raw = fields;
+        raw["hook_event_name"] = json!("Interrupt");
+        let hook = make_hook_request(raw.clone()).typed_input().unwrap();
+        assert_eq!(serde_json::to_value(&hook).unwrap(), raw);
+        let HookInput::Interrupt(stop) = hook else {
+            panic!("expected interrupt")
+        };
+        assert!(stop.extra.is_empty());
+        assert_eq!(stop.source(), Some(expected));
+        if expected == "session" {
+            assert_eq!(stop.source, Some(InterruptSource::Session));
+            assert_eq!(stop.reason, Some(InterruptReason::PermissionDenied));
+            assert_eq!(stop.via, Some(InterruptVia::Client));
+        }
+    }
+}
+
+#[test]
 fn hook_input_supports_unknown_events_and_preserves_fields() {
     let raw = json!({
         "hook_event_name": "FutureLifecycleEvent",
@@ -819,11 +893,13 @@ fn hook_input_rejects_malformed_known_events_without_falling_back_or_leaking() {
         // Known events with wrong field types (including events whose fields are all optional)
         json!({ "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": secret }),
         json!({ "hook_event_name": "PostToolBatch", "batch_results": secret }),
+        json!({ "hook_event_name": "PostToolBatch", "tool_calls": [{"tool_name":secret}] }),
         json!({ "hook_event_name": "PreSkillShellCommand", "tool_name": "Bash", "tool_input": secret }),
         json!({ "hook_event_name": "UserPromptExpansion", "command_name": 42, "prompt": secret }),
         json!({ "hook_event_name": "MessageDisplay", "delta": 42, "cwd": secret }),
         json!({ "hook_event_name": "Stop", "stop_hook_active": secret }),
         json!({ "hook_event_name": "Interrupt", "interrupt_source": 42, "cwd": secret }),
+        json!({ "hook_event_name": "Interrupt", "source": 42, "cwd": secret }),
         json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": 42, "cwd": secret }),
         json!({ "hook_event_name": "PreModelSwitch", "from_model": "a", "to_model": "b", "context_tokens": secret }),
     ];

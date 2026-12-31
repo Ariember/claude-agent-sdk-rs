@@ -212,6 +212,67 @@ fn stream_event_preserves_event_payload() {
 }
 
 #[test]
+fn typed_result_usage_and_reasons_keep_raw_data_and_unknown_values() {
+    let raw = json!({"type":"result","subtype":"success","session_id":"s","is_error":false,
+        "origin":{"kind":"peer","from":"somewhere","senderTaskId":"t","future":7},
+        "stop_reason":"end_turn","terminal_reason":"future_reason","api_error_status":429,
+        "usage":{"output_tokens":10,"server_tool_use":{"web_search_requests":1}},
+        "modelUsage":{"sonnet":{"inputTokens":12,"costUSD":0.001,"future":true}},
+        "permission_denials":[{"tool_name":"Edit","tool_use_id":"u","tool_input":{}}],
+        "deferred_tool_use":{"name":"Edit","id":"u","input":{}}
+    });
+    let msg = Message::try_from(raw.clone()).unwrap();
+    assert_eq!(json!(msg), raw);
+    let Message::Result(mut res) = msg else {
+        panic!("expected result")
+    };
+    let origin = res.origin.as_ref().unwrap();
+    assert_eq!(origin.kind, MessageOriginKind::Peer);
+    assert_eq!(origin.sender_task_id.as_deref(), Some("t"));
+    assert_eq!(origin.extra["future"], 7);
+    assert_eq!(
+        res.terminal_reason,
+        Some(TerminalReason::Other("future_reason".into()))
+    );
+    assert_eq!(res.stop_reason, Some(StopReason::EndTurn));
+    assert_eq!(res.api_error_status, Some(429));
+    let usage = res.typed_usage().unwrap().unwrap();
+    assert_eq!(usage.input_tokens, None);
+    assert_eq!(usage.server_tool_use.unwrap().web_search_requests, Some(1));
+    let models = res.typed_model_usage().unwrap().unwrap();
+    assert_eq!(models["sonnet"].input_tokens, Some(12));
+    assert_eq!(models["sonnet"].cost_usd, Some(0.001));
+    assert_eq!(models["sonnet"].extra["future"], true);
+    assert_eq!(
+        res.permission_denials().unwrap().unwrap()[0].tool_use_id,
+        "u"
+    );
+    assert_eq!(res.deferred_tool_use().unwrap().unwrap().name, "Edit");
+    res.model_usage = Some(json!({"sonnet":{"costUSD":"bad"}}));
+    assert!(matches!(res.typed_model_usage(), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn server_tool_blocks_round_trip_without_becoming_host_calls() {
+    let raw = json!([
+        {"type":"server_tool_use","name":"advisor","input":{},"id":"s","extra_flag":true},
+        {"type":"advisor_tool_result","tool_use_id":"s","content":{"type":"response"},"new":1},
+        {"type":"web_search_tool_result","tool_use_id":"w","content":[{"title":"x"}]}
+    ]);
+    let blocks: Vec<ContentBlock> = serde_json::from_value(raw.clone()).unwrap();
+    assert!(matches!(&blocks[0],ContentBlock::ServerToolUse { id,.. } if id=="s"));
+    assert!(
+        matches!(&blocks[1],ContentBlock::ServerToolResult(b) if b.kind=="advisor_tool_result" && b.tool_use_id=="s")
+    );
+    assert!(matches!(&blocks[2],ContentBlock::ServerToolResult(b) if b.content[0]["title"]=="x"));
+    assert_eq!(json!(blocks), raw);
+    assert!(
+        serde_json::from_value::<ContentBlock>(json!({"type":"advisor_tool_result","content":{}}))
+            .is_err()
+    );
+}
+
+#[test]
 fn result_message_success_and_error() {
     let success_raw = json!({
         "type": "result",

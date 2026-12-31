@@ -1,7 +1,7 @@
 mod info;
 mod spare;
 pub use info::{AccountInfo, ModelInfo};
-pub use spare::{ClaimOptions, SpareProcess, prewarm_spare};
+pub use spare::{ClaimOptions, ClaimReceipt, SpareProcess, prewarm_spare};
 
 use std::{
     collections::VecDeque,
@@ -126,6 +126,7 @@ impl ClaudeClient {
 
     /// Refresh capabilities and redispatch pending control requests after a transport gap.
     /// The original initialize_response remains the startup snapshot.
+    /// A remote peer may ignore ordinary hooks. Check [`Self::hooks_applied`] after refresh.
     pub async fn reinitialize(&self) -> Result<Value> {
         let init = self.control().initialize(false).await?;
         *self.0.latest_init.write().expect("initialization poisoned") = Some(init.clone());
@@ -509,15 +510,13 @@ struct ResponseState<'a> {
 impl ResponseState<'_> {
     fn boundary(&self, tasks: &mut TaskState) -> Option<ResponseRead> {
         let mut ledger = self.client.ledger();
-        if self.waiting && !self.turn_open && tasks.foreground_interrupted(&ledger) {
-            // The requested turn has ended. Keep tracking its surviving
-            // agents on this connection, independently of the current read.
+        tasks.apply_interrupt(&mut ledger);
+        if self.waiting && !self.turn_open && ledger.interrupted_result() {
+            // The ack can arrive after the result. End this read in either
+            // order, retaining agents only when individual stops were requested.
             return Some(ResponseRead::End);
         }
         if ledger.interrupted_idle() {
-            if !self.interrupt_grace {
-                tasks.finish_interrupted_agents();
-            }
             if ledger.len() == 0 {
                 ledger.finish_interrupt();
                 return Some(ResponseRead::End);
@@ -667,6 +666,11 @@ pub async fn prewarm(options: ClaudeOptions) -> Result<PrewarmedClient> {
 }
 
 impl PrewarmedClient {
+    /// Wait for termination without preventing the connection from closing.
+    pub fn exited(&self) -> impl Future<Output = Result<()>> + Send + 'static {
+        self.0.control().transport.finished()
+    }
+
     pub fn process_id(&self) -> u32 {
         self.0.process_id()
     }
@@ -676,6 +680,21 @@ impl PrewarmedClient {
     }
 
     pub async fn query(self, input: impl Into<QueryInput>) -> Result<MessageStream<'static>> {
+        self.start_query(input.into(), false).await
+    }
+
+    /// Keep the input open after the initial prompts for interactive control.
+    pub async fn query_controlled(self, input: impl Into<QueryInput>) -> Result<ControlledQuery> {
+        let client = self.0.clone();
+        let messages = self.start_query(input.into(), true).await?;
+        Ok(ControlledQuery { client, messages })
+    }
+
+    async fn start_query(
+        self,
+        input: QueryInput,
+        keep_open: bool,
+    ) -> Result<MessageStream<'static>> {
         let client = self.0;
         let mut state = Query {
             clock: BackgroundWait::new(client.0.background_ceiling),
@@ -691,14 +710,60 @@ impl PrewarmedClient {
             session_state: None,
             closing: false,
         };
-        match input.into() {
+        match input {
             QueryInput::Single(message) => state.send(message).await?,
             QueryInput::Stream(stream) => state.input = Some(stream),
+        }
+        if keep_open {
+            // A live handle can supply more input even after the initial
+            // stream ends. Preserve the normal inbox and backpressure rules.
+            let pending = stream::pending();
+            state.input = Some(match state.input.take() {
+                Some(input) => input.chain(pending).boxed(),
+                None => pending.boxed(),
+            });
         }
         Ok(stream::try_unfold(state, |mut state| async move {
             Ok(state.next().await?.map(|message| (message, state)))
         })
         .boxed())
+    }
+}
+
+/// An interactive message stream with the controls of a [`ClaudeClient`].
+/// It stays open across results. Use one reader and close when finished.
+pub struct ControlledQuery {
+    client: ClaudeClient,
+    messages: MessageStream<'static>,
+}
+
+impl ControlledQuery {
+    /// A handle for sending input or controls while another task polls the stream.
+    pub fn client(&self) -> ClaudeClient {
+        self.client.clone()
+    }
+
+    /// Stop consuming the input stream and wait for CLI shutdown.
+    pub async fn close(self) -> Result<()> {
+        drop(self.messages);
+        self.client.close().await
+    }
+}
+
+impl std::ops::Deref for ControlledQuery {
+    type Target = ClaudeClient;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Stream for ControlledQuery {
+    type Item = Result<Message>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.messages.as_mut().poll_next(cx)
     }
 }
 
@@ -924,4 +989,13 @@ pub async fn query_stream<T: Into<UserMessage>>(
     options: ClaudeOptions,
 ) -> Result<MessageStream<'static>> {
     query(QueryInput::stream(prompts), options).await
+}
+
+/// Open an interactive stream. Send further prompts with `send_message` or
+/// `send_user_message` and call [`ControlledQuery::close`] after the final turn.
+pub async fn query_controlled(
+    prompt: impl Into<QueryInput>,
+    options: ClaudeOptions,
+) -> Result<ControlledQuery> {
+    prewarm(options).await?.query_controlled(prompt).await
 }

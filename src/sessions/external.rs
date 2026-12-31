@@ -519,6 +519,7 @@ impl ExternalSessionManager {
                 &found.key.session_id,
                 transcript::ChainMode::Main,
                 None,
+                options.include_system_messages,
             )
         })))
     }
@@ -606,6 +607,7 @@ impl ExternalSessionManager {
                 &found.key.session_id,
                 transcript::ChainMode::Subagent,
                 Some(&parent),
+                options.include_system_messages,
             )
         })))
     }

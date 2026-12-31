@@ -147,6 +147,88 @@ fn hidden_state(state: &str) -> Value {
 }
 
 #[tokio::test]
+async fn controlled_query_accepts_more_input_and_controls_after_initial_result() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let first = peer.read_frame().await.unwrap();
+        assert_eq!(first["message"]["content"], "one");
+        peer.write_frame(&result_frame("first", &[first["uuid"].as_str().unwrap()]))
+            .await;
+        let control = peer.read_frame().await.unwrap();
+        assert_eq!(
+            control["request"],
+            json!({"subtype":"set_model","model":"sonnet"})
+        );
+        peer.write_frame(&json!({"type":"control_response","response":{
+            "subtype":"success","request_id":control["request_id"],"response":{}
+        }}))
+        .await;
+        let second = peer.read_frame().await.unwrap();
+        assert_eq!(second["message"]["content"], "two");
+        peer.write_frame(&result_frame("second", &[second["uuid"].as_str().unwrap()]))
+            .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let opts = ClaudeOptions::builder().custom_transport(transport).build();
+    let mut run =
+        claude_agent_sdk::query_controlled(QueryInput::stream(stream::iter(["one"])), opts)
+            .await
+            .unwrap();
+    assert_eq!(run.next().await.unwrap().unwrap().text(), Some("first"));
+    let control = run.client();
+    let write = async {
+        control.set_model("sonnet").await.unwrap();
+        control.send_message("two").await.unwrap();
+    };
+    let (next, ()) = timeout(LIMIT, async { tokio::join!(run.next(), write) })
+        .await
+        .unwrap();
+    assert_eq!(next.unwrap().unwrap().text(), Some("second"));
+    run.close().await.unwrap();
+    peer_done.await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_receipt_preserves_wire_values_and_exit_watch_does_not_retain_spare() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({"hooks_applied":true})).await;
+        let claim = peer.read_frame().await.unwrap();
+        assert_eq!(claim["request"]["subtype"], "claim_session");
+        peer.write_frame(&json!({"type":"control_response","response":{
+            "subtype":"success","request_id":claim["request_id"],"response":{
+                "session_id":"new","parked_ms":150,"sdk_mcp_settled":false,"cwd":"project",
+                "initialize":{"commands":[]},"future":1
+            }
+        }}))
+        .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let spare = claude_agent_sdk::prewarm_spare(
+        ClaudeOptions::builder().custom_transport(transport).build(),
+    )
+    .await
+    .unwrap();
+    let exited = spare.exited();
+    let (warm, receipt) = spare
+        .claim_with_receipt(".", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(receipt.session_id, "new");
+    assert_eq!(receipt.parked_ms, Some(150));
+    assert_eq!(receipt.sdk_mcp_settled, Some(false));
+    assert_eq!(receipt.cwd, std::path::Path::new("project"));
+    assert_eq!(receipt.extra["future"], 1);
+    assert_eq!(receipt.initialize, Some(json!({"commands":[]})));
+    let claimed_exit = warm.exited();
+    let client = warm.into_client();
+    assert_eq!(client.hooks_applied().unwrap(), Some(true));
+    drop(client);
+    timeout(LIMIT, exited).await.unwrap().unwrap();
+    timeout(LIMIT, claimed_exit).await.unwrap().unwrap();
+    peer_done.await.unwrap();
+}
+
+#[tokio::test]
 async fn default_query_with_can_use_tool_keeps_stdin_open_for_background_agent() {
     let approval_seen = Arc::new(AtomicBool::new(false));
     let approval_flag = Arc::clone(&approval_seen);
@@ -1095,6 +1177,59 @@ async fn snapshot_only_agents_cannot_suspend_the_ceiling_or_hide_a_live_agent() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn untyped_task_cannot_suspend_the_gap_even_if_ambient() {
+    for (idle, ambient) in [
+        (true, None),
+        (false, None),
+        (true, Some(true)),
+        (false, Some(true)),
+    ] {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let prompt = peer.read_frame().await.unwrap();
+            peer.write_frame(&hidden_state("running")).await;
+            let mut task = json!({"type":"system","subtype":"task_started","task_id":"unknown"});
+            if let Some(value) = ambient {
+                task["ambient"] = value.into();
+            }
+            peer.write_frame(&task).await;
+            peer.write_frame(&result_frame("ready", &[prompt["uuid"].as_str().unwrap()]))
+                .await;
+            if idle {
+                peer.write_frame(&hidden_state("idle")).await;
+            }
+            assert!(peer.read_frame().await.is_none());
+        });
+        let client = ClaudeClient::connect(
+            ClaudeOptions::builder()
+                .custom_transport(transport)
+                .wait_for_background_agents(true)
+                .background_wait_ceiling(Duration::from_secs(2))
+                .build(),
+        )
+        .await
+        .unwrap();
+        client.send_message("start").await.unwrap();
+        let mut response = client.receive_response();
+        assert!(
+            matches!(response.next().await, Some(Ok(Message::System(s))) if s.task_id() == Some("unknown"))
+        );
+        assert_eq!(
+            response.next().await.unwrap().unwrap().text(),
+            Some("ready")
+        );
+        let start = tokio::time::Instant::now();
+        assert!(timeout(LIMIT, response.next()).await.unwrap().is_none());
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(if idle { 0 } else { 2 })
+        );
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn per_task_stop_preserves_a_workflow_until_individually_stopped() {
     let (transport, peer_done) = transport_with(|mut peer| async move {
         let init = peer.accept_initialize(json!({})).await;
@@ -1162,8 +1297,8 @@ async fn per_task_stop_preserves_a_workflow_until_individually_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn per_task_stop_finishes_the_interrupted_result_in_either_ack_order() {
-    for ack_first in [false, true] {
+async fn interrupted_result_finishes_in_either_ack_order_and_respects_stop_policy() {
+    for (ack_first, preserve) in [(false, false), (true, false), (false, true), (true, true)] {
         let (transport, peer_done) = transport_with(move |mut peer| async move {
             peer.accept_initialize(json!({})).await;
             let first = peer.read_frame().await.unwrap();
@@ -1186,12 +1321,20 @@ async fn per_task_stop_finishes_the_interrupted_result_in_either_ack_order() {
             tokio::time::sleep(Duration::from_millis(50)).await;
             peer.write_frame(&b).await;
             peer.write_frame(&hidden_state("idle")).await;
+            let next = peer.read_frame().await.unwrap();
+            peer.write_frame(&result_frame("next", &[next["uuid"].as_str().unwrap()]))
+                .await;
+            if preserve {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                peer.write_frame(&json!({"type":"system","subtype":"task_notification","task_id":"work","status":"completed"})).await;
+            }
             assert!(peer.read_frame().await.is_none());
         });
         let client = ClaudeClient::connect(
             ClaudeOptions::builder()
                 .custom_transport(transport)
-                .per_task_stop_affordance(true)
+                .per_task_stop_affordance(preserve)
+                .background_wait_ceiling(Duration::from_secs(2))
                 .wait_for_background_agents(true)
                 .build(),
         )
@@ -1210,9 +1353,86 @@ async fn per_task_stop_finishes_the_interrupted_result_in_either_ack_order() {
             .await
             .unwrap();
         ack.unwrap();
+        client.send_message("next").await.unwrap();
+        let mut next = client.receive_response();
+        assert_eq!(next.next().await.unwrap().unwrap().text(), Some("next"));
+        if preserve {
+            assert!(timeout(LIMIT, next.next()).await.is_err());
+            assert!(
+                matches!(next.next().await, Some(Ok(Message::System(s))) if s.task_id() == Some("work"))
+            );
+        }
+        assert!(timeout(LIMIT, next.next()).await.unwrap().is_none());
         client.close().await.unwrap();
         peer_done.await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_ack_after_reader_drops_retires_only_the_old_agents() {
+    let (release, ready) = oneshot::channel();
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let prompt = peer.read_frame().await.unwrap();
+        peer.write_frame(&hidden_state("running")).await;
+        peer.write_frame(&json!({"type":"system", "subtype":"task_started",
+            "task_type":"local_agent", "task_id":"old"}))
+            .await;
+        let interrupt = peer.read_frame().await.unwrap();
+        peer.write_frame(&result_frame(
+            "interrupted",
+            &[prompt["uuid"].as_str().unwrap()],
+        ))
+        .await;
+        ready.await.unwrap();
+        peer.write_frame(&json!({"type":"control_response","response":{
+            "subtype":"success","request_id":interrupt["request_id"],"response":{}
+        }}))
+        .await;
+        let next = peer.read_frame().await.unwrap();
+        peer.write_frame(&hidden_state("idle")).await;
+        peer.write_frame(&json!({"type":"system", "subtype":"task_started",
+            "task_type":"local_agent", "task_id":"new"}))
+            .await;
+        peer.write_frame(&result_frame("next", &[next["uuid"].as_str().unwrap()]))
+            .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        peer.write_frame(&json!({"type":"system","subtype":"task_notification",
+            "task_id":"new","status":"completed"}))
+            .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let client = ClaudeClient::connect(
+        ClaudeOptions::builder()
+            .custom_transport(transport)
+            .wait_for_background_agents(true)
+            .background_wait_ceiling(Duration::from_secs(2))
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.send_message("first").await.unwrap();
+    let mut first = client.receive_response();
+    assert!(matches!(first.next().await,Some(Ok(Message::System(s))) if s.task_id()==Some("old")));
+    let read = async move {
+        assert_eq!(
+            first.next().await.unwrap().unwrap().text(),
+            Some("interrupted")
+        );
+        drop(first);
+        release.send(()).unwrap();
+    };
+    let (ack, ()) = tokio::join!(client.interrupt(), read);
+    ack.unwrap();
+    client.send_message("second").await.unwrap();
+    let mut next = client.receive_response();
+    assert!(matches!(next.next().await,Some(Ok(Message::System(s))) if s.task_id()==Some("new")));
+    assert_eq!(next.next().await.unwrap().unwrap().text(), Some("next"));
+    assert!(timeout(LIMIT, next.next()).await.is_err());
+    assert!(matches!(next.next().await,Some(Ok(Message::System(s))) if s.task_id()==Some("new")));
+    assert!(timeout(LIMIT, next.next()).await.unwrap().is_none());
+    client.close().await.unwrap();
+    peer_done.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

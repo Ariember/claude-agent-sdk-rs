@@ -24,6 +24,7 @@ const SANDBOX_COMBINED_LISTS: &[&str] = &[
     "filesystem.denyRead",
     "filesystem.denyWrite",
     "network.deniedDomains",
+    "network.deny",
     "credentials.files",
     "credentials.envVars",
 ];
@@ -87,6 +88,118 @@ pub struct SandboxTlsTerminateConfig {
     pub ca_key_path: Option<String>,
 }
 
+/// One domain or path pattern, or a nonempty list of alternatives.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SandboxNetworkPattern {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl SandboxNetworkPattern {
+    fn valid(&self) -> bool {
+        match self {
+            Self::One(s) => !s.trim().is_empty(),
+            Self::Many(list) => !list.is_empty() && list.iter().all(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+/// Omit `access` to match both reads and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetworkAccess {
+    Write,
+}
+
+/// Lifetime of an affirmative response for rules that can prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetworkYesLasts {
+    Request,
+    Session,
+}
+
+/// An exception to a network rule, as a path or a set of request conditions.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SandboxNetworkException {
+    Path(String),
+    Rule {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        domain: Option<SandboxNetworkPattern>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<SandboxNetworkPattern>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+        /// An empty list matches GraphQL queries without mutations.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mutations: Option<Vec<String>>,
+    },
+}
+
+/// A domain or a structured `sandbox.network.deny` rule interpreted by the CLI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum SandboxNetworkDeny {
+    Domain(String),
+    Rule {
+        domain: SandboxNetworkPattern,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access: Option<SandboxNetworkAccess>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<SandboxNetworkPattern>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        when: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unless: Option<Vec<SandboxNetworkException>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yes_lasts: Option<SandboxNetworkYesLasts>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        yes_covers: Option<SandboxNetworkPattern>,
+    },
+}
+
+impl From<String> for SandboxNetworkDeny {
+    fn from(domain: String) -> Self {
+        Self::Domain(domain)
+    }
+}
+
+impl From<&str> for SandboxNetworkDeny {
+    fn from(domain: &str) -> Self {
+        Self::Domain(domain.to_owned())
+    }
+}
+
+impl SandboxNetworkDeny {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Domain(domain) => !domain.trim().is_empty(),
+            Self::Rule {
+                domain,
+                path,
+                unless,
+                yes_covers,
+                ..
+            } => {
+                domain.valid()
+                    && path.as_ref().is_none_or(SandboxNetworkPattern::valid)
+                    && yes_covers.as_ref().is_none_or(SandboxNetworkPattern::valid)
+                    && unless.iter().flatten().all(|except| match except {
+                        SandboxNetworkException::Path(path) => !path.trim().is_empty(),
+                        SandboxNetworkException::Rule { domain, path, .. } => {
+                            domain.as_ref().is_none_or(SandboxNetworkPattern::valid)
+                                && path.as_ref().is_none_or(SandboxNetworkPattern::valid)
+                        }
+                    })
+            }
+        }
+    }
+}
+
 /// Network policy for commands run inside the CLI sandbox.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -95,6 +208,8 @@ pub struct SandboxNetworkConfig {
     pub allowed_domains: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denied_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny: Option<Vec<SandboxNetworkDeny>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict_allowlist: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -519,10 +634,12 @@ fn merge_sandbox_settings(
     if let Some(opt_net) = option.get("network").and_then(Value::as_object)
         && let Some(merged_net) = merged.get_mut("network").and_then(Value::as_object_mut)
     {
-        let has_denied = opt_net
-            .get("deniedDomains")
-            .and_then(Value::as_array)
-            .is_some_and(|list| !list.is_empty());
+        let has_denied = ["deniedDomains", "deny"].iter().any(|key| {
+            opt_net
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|list| !list.is_empty())
+        });
         // Traffic routed through an inherited custom proxy would bypass domain lists.
         if opt_net.contains_key("allowedDomains")
             || has_denied
@@ -541,6 +658,11 @@ fn merge_sandbox_settings(
 
 fn validate_sandbox(config: &SandboxSettings) -> Result<()> {
     if let Some(network) = &config.network {
+        if !network.deny.iter().flatten().all(SandboxNetworkDeny::valid) {
+            return Err(Error::InvalidOption(
+                "sandbox network deny patterns cannot be empty",
+            ));
+        }
         if network.http_proxy_port == Some(0) || network.socks_proxy_port == Some(0) {
             return Err(Error::InvalidOption("sandbox proxy ports must be positive"));
         }

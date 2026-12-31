@@ -23,6 +23,19 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
+const REQUEST_CANCELLED: i64 = -32800;
+
+pub(crate) fn valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+pub(crate) fn duplicate_request(id: Value) -> Value {
+    jsonrpc_error(id, INVALID_REQUEST, "request id is already in flight")
+}
+
+pub(crate) fn cancelled_request(id: Value) -> Value {
+    jsonrpc_error(id, REQUEST_CANCELLED, "request cancelled")
+}
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -718,7 +731,7 @@ impl McpServer {
 
         let id = match obj.remove("id") {
             None => None,
-            Some(id) if id.is_string() || id.is_i64() || id.is_u64() => Some(id),
+            Some(id) if valid_request_id(&id) => Some(id),
             Some(_) => {
                 return Ok(Some(jsonrpc_error(
                     Value::Null,

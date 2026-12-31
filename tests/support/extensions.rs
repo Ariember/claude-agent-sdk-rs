@@ -269,8 +269,9 @@ async fn claim_and_reinitialize() -> TestResult {
     std::fs::create_dir_all(&project)?;
     let spare = prewarm_spare(isolated_cli(root.path()).build()).await?;
     let pid = spare.process_id();
-    let client = spare
-        .claim(
+    let exited = spare.exited();
+    let (warm, claimed) = spare
+        .claim_with_receipt(
             &project,
             ClaimOptions {
                 permission_mode: Some(PermissionMode::Plan),
@@ -278,8 +279,11 @@ async fn claim_and_reinitialize() -> TestResult {
                 ..Default::default()
             },
         )
-        .await?
-        .into_client();
+        .await?;
+    assert!(!claimed.session_id.is_empty());
+    assert!(claimed.initialize.is_some());
+    assert!(claimed.sdk_mcp_settled.is_some());
+    let client = warm.into_client();
     assert_eq!(client.process_id(), pid);
     assert!(client.reinitialize().await?["commands"].is_array());
     let receipt = client
@@ -289,6 +293,7 @@ async fn claim_and_reinitialize() -> TestResult {
     assert!(receipt.still_queued.is_empty());
     assert_eq!(receipt.cancelled.as_deref(), Some([].as_slice()));
     client.close().await?;
+    exited.await?;
     Ok(())
 }
 

@@ -262,6 +262,7 @@ fn thinking_flags_are_mutually_exclusive() {
     for (display, value) in [
         (ThinkingDisplay::Omitted, "omitted"),
         (ThinkingDisplay::Summarized, "summarized"),
+        (ThinkingDisplay::Highlights, "highlights"),
     ] {
         let opts = ClaudeOptions::builder().thinking_display(display);
         invalid(opts.clone().thinking(ThinkingConfig::Disabled));
@@ -271,6 +272,46 @@ fn thinking_flags_are_mutually_exclusive() {
                 .contains(&format!("--thinking-display={value}"))
         );
     }
+}
+
+#[test]
+fn external_mcp_can_use_stdin_without_a_temporary_file_or_argv_payload() {
+    let server = || crate::McpServerConfig::Http {
+        url: "https://example.invalid".into(),
+        headers: BTreeMap::from([("X-Private".into(), "private-value".into())]),
+    };
+    let builder = ClaudeOptions::builder()
+        .mcp_servers_delivery(McpServersDelivery::Initialize)
+        .settings_delivery(SettingsDelivery::Initialize)
+        .settings(json!({}));
+    let mut opts = checked(
+        builder.clone().external_mcp_server(
+            "search",
+            server()
+                .with_timeout(Duration::from_millis(2500))
+                .with_always_load(false),
+        ),
+    );
+    assert!(opts.prepare_mcp().unwrap().is_none());
+    let flags = opts.args();
+    assert_eq!(
+        flags.iter().filter(|s| *s == "--await-initialize").count(),
+        1
+    );
+    assert!(
+        !flags
+            .iter()
+            .any(|s| s.contains("private-value") || s == "--mcp-config")
+    );
+    let init = opts.extensions.initialize_fields(&opts).unwrap();
+    assert_eq!(
+        init["mcpServers"]["search"],
+        json!({"type":"http","url":"https://example.invalid",
+        "headers":{"X-Private":"private-value"},"timeout":2500,"alwaysLoad":false})
+    );
+    let bad =
+        builder.external_mcp_server("search", server().with_timeout(Duration::from_millis(999)));
+    assert!(bad.build().validate().is_err());
 }
 
 #[test]

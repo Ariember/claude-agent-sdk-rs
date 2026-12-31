@@ -147,6 +147,33 @@ fn sdk_agents_are_sent_over_stdin_in_camel_case() {
 }
 
 #[test]
+fn agent_overrides_reach_initialize_and_unknown_options_are_rejected() {
+    let raw = json!({
+        "description":"review","prompt":"review changes","effort":20,
+        "autoCompactWindow":4096,"omitClaudeMd":true,"observer":"a,b",
+        "observerMessage":"report progress","criticalSystemReminder_EXPERIMENTAL":"keep scope"
+    });
+    let agent: AgentDefinition = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(agent.effort, Some(Effort::Numeric(20)));
+    let options = ClaudeOptions::builder()
+        .define_agent("review", agent)
+        .build();
+    options.validate().unwrap();
+    let init = options.extensions.initialize_fields(&options).unwrap();
+    assert_eq!(init["agents"]["review"], raw);
+    let mut unknown = raw;
+    unknown["futureField"] = true.into();
+    assert!(serde_json::from_value::<AgentDefinition>(unknown).is_err());
+    assert!(
+        ClaudeOptions::builder()
+            .effort(Effort::Numeric(20))
+            .build()
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
 fn invalid_grants_settings_agents_and_deadlines_are_rejected_before_spawn() {
     let b = ClaudeOptions::builder().env_clear();
     for bad in [
