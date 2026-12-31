@@ -1,5 +1,7 @@
 //! Opt-in integration tests. Only live_query contacts the configured model provider.
 
+#[path = "support/extensions.rs"]
+mod extensions;
 mod support;
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
@@ -168,12 +170,20 @@ async fn local_stream_and_approval() -> TestResult {
     let options = loopback_cli(dir.path(), &listener)?
         .tools(["Read"])
         .max_turns(3)
-        .hook(HookEvent::PreToolUse, Some("Read"), move |req| {
-            if req.hook_event() == Some(HookEvent::PreToolUse) && req.tool_name() == Some("Read") {
-                pre.send("pre").unwrap();
-            }
-            async { HookOutput::ask("Confirm the fixture path") }
-        })
+        .typed_hook(
+            HookEvent::PreToolUse,
+            Some("Read"),
+            Some(Duration::from_secs(5)),
+            move |req| {
+                if let claude_agent_sdk::HookInput::PreToolUse(input) = req
+                    && input.tool_name == "Read"
+                    && input.tool_input["file_path"].is_string()
+                {
+                    pre.send("pre").unwrap();
+                }
+                async { HookOutput::ask("Confirm the fixture path") }
+            },
+        )
         .can_use_tool(move |request| {
             let approve = approve.clone();
             let approved = approved.clone();
@@ -187,6 +197,10 @@ async fn local_stream_and_approval() -> TestResult {
             }
         })
         .hook(HookEvent::PostToolUse, Some("Read"), move |request| {
+            assert!(matches!(
+                request.typed_input(),
+                Ok(claude_agent_sdk::HookInput::PostToolUse(_))
+            ));
             let rewritten = request
                 .tool_input()
                 .and_then(|input| input["file_path"].as_str())
@@ -462,6 +476,13 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
         let sessions = store.list_sessions(list.clone())?;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, source);
+        store.rename_session(&source, "Source title", Some(dir.path()))?;
+        store.tag_session(&source, Some("example"), Some(dir.path()))?;
+        let info = store.get_session_info(&source, Some(dir.path()))?.unwrap();
+        assert_eq!(info.custom_title.as_deref(), Some("Source title"));
+        assert_eq!(info.tag.as_deref(), Some("example"));
+        store.tag_session(&source, None, Some(dir.path()))?;
+        assert_eq!(store.get_session_info(&source, None)?.unwrap().tag, None);
         let original = store.get_session_messages(&source, history.clone())?;
         assert_eq!(
             original.first().and_then(|m| m.text()),

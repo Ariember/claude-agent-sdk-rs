@@ -186,7 +186,14 @@ fn handle_initialize(frame: &Value, state: &mut State, writer: &mut impl Write) 
     assert!(subtype == "initialize");
     state.hooks = request.get("hooks").expect("missing hooks field").clone();
     assert!(state.hooks.is_null() || state.hooks.is_object());
-    send_control_response(writer, id, json!({ "hooks_applied": true, "mock": true }));
+    let mut response = json!({ "hooks_applied": true, "mock": true });
+    let mut args = std::env::args().skip(1);
+    if let Some(path) = args.next().filter(|arg| arg.ends_with("cli.js")) {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "rust-argv-fixture");
+        response["execPath"] = json!(std::env::current_exe().unwrap());
+        response["argv"] = json!(args.collect::<Vec<_>>());
+    }
+    send_control_response(writer, id, response);
 }
 
 fn handle_control_request<W: Write>(frame: &Value, state: &mut State, writer: &mut W) {

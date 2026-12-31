@@ -17,6 +17,7 @@ use tokio::{
     process::ChildStdout,
     sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
+    time::{Instant, timeout_at},
 };
 
 use crate::{
@@ -24,6 +25,7 @@ use crate::{
     ToolPermissionRequest, UserContent,
     error::deadline,
     options::Handlers,
+    sessions::SessionMirror,
     transport::{Frames, Transport, Writer},
 };
 
@@ -32,6 +34,8 @@ use crate::{
 pub(crate) enum Request<'a> {
     Initialize {
         hooks: Value,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        agents: &'a BTreeMap<String, crate::AgentDefinition>,
     },
     Interrupt,
     SetPermissionMode {
@@ -157,15 +161,31 @@ fn hook_config(handlers: &Handlers) -> Value {
     }
     let mut events = BTreeMap::<&str, Vec<Value>>::new();
     for (i, hook) in handlers.hooks.iter().enumerate() {
-        events.entry(hook.event.as_str()).or_default().push(json!({
+        let mut matcher = json!({
             "matcher": hook.matcher,
             "hookCallbackIds": [hook_id(i)],
-        }));
+        });
+        if let Some(timeout) = hook.timeout.or(handlers.timeout) {
+            matcher["timeout"] = json!(timeout.as_secs_f64());
+        }
+        events.entry(hook.event.as_str()).or_default().push(matcher);
     }
     json!(events)
 }
 
 type CallbackResult = std::result::Result<Value, &'static str>;
+
+async fn run_callback<T>(
+    timeout: Option<Duration>,
+    callback: impl Future<Output = T>,
+) -> std::result::Result<T, &'static str> {
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, callback)
+            .await
+            .map_err(|_| "SDK callback timed out"),
+        None => Ok(callback.await),
+    }
+}
 
 async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
     match request.get("subtype").and_then(Value::as_str) {
@@ -177,7 +197,9 @@ async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
             let permission: ToolPermissionRequest =
                 serde_json::from_value(request).map_err(|_| "invalid can_use_tool request")?;
             let original = permission.input.clone();
-            callback(permission).await.into_wire(original)
+            run_callback(handlers.timeout, callback(permission))
+                .await?
+                .into_wire(original)
         }
         Some("hook_callback") => {
             let req: HookRequest =
@@ -198,7 +220,8 @@ async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
             {
                 return Err("hook event does not match callback");
             }
-            let output = (hook.callback)(req).await;
+            let output =
+                run_callback(hook.timeout.or(handlers.timeout), (hook.callback)(req)).await??;
             if let Some(specific) = &output.hook_specific_output {
                 if specific.hook_event_name != hook.event.as_str() {
                     return Err("hook output does not match the registered event");
@@ -223,7 +246,8 @@ async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
                 return Err("invalid MCP message");
             }
             let notification = message.get("id").is_none();
-            let response = match callback(message).await.map_err(|_| "MCP handler failed")? {
+            let reply = run_callback(handlers.timeout, callback(message)).await?;
+            let response = match reply.map_err(|_| "MCP handler failed")? {
                 Some(reply) if reply.is_object() => reply,
                 None if notification => json!({"jsonrpc":"2.0", "result":{}}),
                 _ => return Err("invalid MCP response"),
@@ -250,24 +274,82 @@ fn request_id(frame: &Value) -> Result<&str> {
         .ok_or(Error::Protocol("missing control request_id"))
 }
 
+/// A single pending delivery lets control traffic pass a saturated inbox.
+/// A second application frame stops pipe reads until the consumer catches up.
+/// The absolute deadline survives cancellation of flush() by select!.
+struct Delivery {
+    sender: mpsc::Sender<Message>,
+    timeout: Option<Duration>,
+    waiting: Option<(Message, Instant)>,
+}
+
+impl Delivery {
+    async fn flush(&mut self) -> Result<()> {
+        if let Some((_, until)) = self.waiting.as_ref() {
+            let permit = timeout_at(*until, self.sender.reserve())
+                .await
+                .map_err(|_| Error::Timeout {
+                    operation: "message backpressure",
+                    duration: self.timeout.expect("pending delivery has a timeout"),
+                })?
+                .map_err(|_| Error::Closed)?;
+            let (message, _) = self.waiting.take().expect("delivery pending");
+            permit.send(message);
+        }
+        Ok(())
+    }
+
+    async fn push(&mut self, message: Message) -> Result<()> {
+        self.flush().await?;
+        match self.sender.try_send(message) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
+            Err(mpsc::error::TrySendError::Full(message)) => {
+                let Some(timeout) = self.timeout else {
+                    return Err(Error::BufferFull {
+                        capacity: self.sender.max_capacity(),
+                    });
+                };
+                self.waiting = Some((message, Instant::now() + timeout));
+                Ok(())
+            }
+        }
+    }
+}
+
 struct Router {
     pending: Arc<Replies>,
     handlers: watch::Receiver<Arc<Handlers>>,
-    messages: mpsc::Sender<Message>,
+    messages: Delivery,
+    mirror: Option<SessionMirror>,
     timeout: Duration,
 }
 
 impl Router {
-    async fn run(self, mut frames: Frames<ChildStdout>, writer: Writer) -> Result<()> {
+    async fn run(mut self, mut frames: Frames<ChildStdout>, writer: Writer) -> Result<()> {
         // Callbacks can wait on other SDK requests, including interrupt. The
         // stdout reader must never await a callback or a blocked stdin write.
         let mut jobs = JoinSet::<(String, Result<()>)>::new();
         let mut active = HashMap::<String, AbortHandle>::new();
         loop {
             let mut frame = tokio::select! {
+                write = async { self.mirror.as_mut().expect("active mirror").flush().await },
+                    if self.mirror.as_ref().is_some_and(SessionMirror::busy) => {
+                    write?;
+                    continue;
+                }
+                delivery = self.messages.flush(), if self.messages.waiting.is_some() => {
+                    delivery?;
+                    continue;
+                }
                 frame = frames.next() => match frame? {
                     Some(frame) => frame,
-                    None => return Ok(()),
+                    None => {
+                        if let Some(mirror) = &mut self.mirror {
+                            mirror.flush().await?;
+                        }
+                        return self.messages.flush().await;
+                    }
                 },
                 Some(done) = jobs.join_next(), if !jobs.is_empty() => {
                     match done {
@@ -314,17 +396,22 @@ impl Router {
                     });
                     active.insert(key, task);
                 }
+                Some("transcript_mirror") if self.mirror.is_some() => {
+                    self.mirror
+                        .as_mut()
+                        .expect("active mirror")
+                        .enqueue(frame)
+                        .await?;
+                }
                 Some(_) => {
                     let message = Message::try_from(frame)
                         .map_err(|_| Error::Protocol("malformed message payload"))?;
-                    self.messages
-                        .try_send(message)
-                        .map_err(|error| match error {
-                            mpsc::error::TrySendError::Closed(_) => Error::Closed,
-                            mpsc::error::TrySendError::Full(_) => Error::BufferFull {
-                                capacity: self.messages.max_capacity(),
-                            },
-                        })?;
+                    if message.is_result()
+                        && let Some(mirror) = &mut self.mirror
+                    {
+                        mirror.flush().await?;
+                    }
+                    self.messages.push(message).await?;
                 }
                 None => return Err(Error::Protocol("expected a frame with a string type")),
             }
@@ -342,19 +429,28 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub async fn connect(options: ClaudeOptions) -> Result<(Self, mpsc::Receiver<Message>, Value)> {
+    pub async fn connect(
+        mut options: ClaudeOptions,
+    ) -> Result<(Self, mpsc::Receiver<Message>, Value)> {
         options.validate()?;
+        let mirror = SessionMirror::prepare(&mut options).await?;
         let (messages, rx) = mpsc::channel(options.message_capacity);
         let pending = Arc::new(Replies::default());
         let timeout = options.request_timeout;
         let init = Request::Initialize {
             hooks: hook_config(&options.handlers),
+            agents: &options.extensions.agents,
         };
         let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
         let router = Router {
+            mirror,
             pending: pending.clone(),
             handlers: routes,
-            messages,
+            messages: Delivery {
+                sender: messages,
+                timeout: options.backpressure_timeout,
+                waiting: None,
+            },
             timeout,
         };
         let transport = Transport::spawn(&options, |frames, writer| router.run(frames, writer))?;
@@ -467,7 +563,8 @@ mod tests {
         );
         assert_eq!(
             json!(Request::Initialize {
-                hooks: hook_config(&Handlers::default())
+                hooks: hook_config(&Handlers::default()),
+                agents: &BTreeMap::new(),
             }),
             json!({"subtype":"initialize","hooks":null})
         );

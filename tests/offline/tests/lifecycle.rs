@@ -63,6 +63,91 @@ async fn assert_released(lock: &File) {
 }
 
 #[tokio::test]
+async fn backpressure_preserves_order_and_routes_a_control_reply_while_full() {
+    let client = ClaudeClient::connect(
+        scenario("pressure")
+            .message_buffer_capacity(1)
+            .message_backpressure(LIMIT)
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.send_message("go").await.unwrap();
+    client.interrupt().await.unwrap();
+    for n in 1..=25 {
+        let Message::System(status) = client.next_message().await.unwrap().unwrap() else {
+            panic!("expected status");
+        };
+        assert_eq!(status.extra["n"], n);
+    }
+    assert!(client.next_message().await.is_none());
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_consumer_gets_a_distinct_backpressure_error() {
+    let client = ClaudeClient::connect(
+        scenario("overflow")
+            .message_buffer_capacity(1)
+            .message_backpressure(Duration::from_millis(40))
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.send_message("go").await.unwrap();
+    // The child doesn't service control requests. Its stdin stays open.
+    assert!(matches!(
+        client.interrupt().await,
+        Err(Error::Timeout {
+            operation: "message backpressure",
+            ..
+        })
+    ));
+    assert!(matches!(
+        client.next_message().await,
+        Some(Ok(Message::System(_)))
+    ));
+    assert!(matches!(
+        client.next_message().await,
+        Some(Err(Error::Timeout {
+            operation: "message backpressure",
+            ..
+        }))
+    ));
+    assert!(client.next_message().await.is_none());
+}
+
+#[tokio::test]
+async fn callbacks_have_independent_deadlines_and_do_not_poison_the_session() {
+    let options = scenario("deadlines")
+        .callback_timeout(Duration::from_millis(60))
+        .hook_with_timeout(
+            HookEvent::PreToolUse,
+            None,
+            Duration::from_millis(30),
+            |_| std::future::pending(),
+        )
+        .hook_with_timeout(
+            HookEvent::PreToolUse,
+            None,
+            Duration::from_secs(2),
+            |_| async {
+                sleep(Duration::from_millis(120)).await;
+                HookOutput::default()
+            },
+        )
+        .can_use_tool(|_| std::future::pending())
+        .mcp_server("test", |_| std::future::pending())
+        .build();
+    let mut stream = query("test", options).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap().text(),
+        Some("completed")
+    );
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn close_is_graceful_idempotent_and_shared_across_clones() {
     let dir = tempfile::tempdir().unwrap();
     let (path, lock) = lock_file(&dir);

@@ -6,11 +6,11 @@
 
 ## 接入
 
-在相邻的 Rust 项目中添加本地依赖，按实际目录调整 `path`。Cargo 包名是 `claude-agent-sdk-rs`，代码中导入 `claude_agent_sdk`。
+在相邻的 Rust 项目中添加本地依赖，按实际目录调整 `path`。Cargo 包名是 `claude-agent-sdk-stdio`，代码中导入 `claude_agent_sdk`。
 
 ```toml
 [dependencies]
-claude-agent-sdk = { package = "claude-agent-sdk-rs", path = "../claude agent sdk rs" }
+claude-agent-sdk = { package = "claude-agent-sdk-stdio", path = "../claude agent sdk rs" }
 futures-util = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -111,6 +111,66 @@ let options = ClaudeOptions::builder()
 - `hook(event, matcher, callback)` 可以多次注册。CLI 负责匹配。回调返回 `HookOutput`，支持阻断、补充上下文及修改输入。CLI 取消反向请求时，SDK 丢弃对应 future，已发生的外部副作用无法回滚。
 - `mcp_server(name, callback)` 为进程内 SDK MCP 服务路由原始 JSON-RPC 消息。回调返回 `Ok(Some(reply))`，通知可以返回 `Ok(None)`。服务负责实现初始化、工具发现和执行等 MCP 方法。
 
+### 强类型 Hook 与超时
+
+`typed_hook` 的第三个参数是此匹配器的超时，`None` 沿用 `callback_timeout`。保留原始请求时可用 `hook_with_timeout` 和 `request.typed_input()?`。SDK 识别 35 种事件，未知事件进入 `HookInput::Unknown`，已知事件格式错误会拒绝调用。具体可触发的事件取决于 CLI 版本。
+
+```rust
+use claude_agent_sdk::{ClaudeOptions, HookEvent, HookInput, HookOutput};
+use std::time::Duration;
+
+let options = ClaudeOptions::builder()
+    .callback_timeout(Duration::from_secs(30))
+    .typed_hook(HookEvent::PreToolUse, Some("Write"), Some(Duration::from_secs(3)),
+        |input| async move {
+            match input {
+                HookInput::PreToolUse(tool) if tool.tool_name == "Write" =>
+                    HookOutput::deny("此会话只读"),
+                _ => HookOutput::default(),
+            }
+        })
+    .build();
+```
+
+超时会丢弃异步回调并向 CLI 返回控制错误。回调中的阻塞代码无法抢占，已发生的副作用也无法撤销。权限边界仍应由工具规则和运行环境保证。
+
+## 代理、Skills 和启动配置
+
+用 `define_agent` 逐个注册或用 `agents` 批量设置。定义随初始化请求写入 stdin。单个会话可用 `agent(name)` 指定主代理，给主代理开放 `Agent` 工具后可以委派子任务。`forward_subagent_text(true)` 将子代理文本转发到带有 `parent_tool_use_id` 的消息。
+
+独立任务使用 `run_agents`。下例最多同时启动两个进程，按输入下标区分结果。每个进程单独计费和限制预算，单个任务出错后可以继续读其他任务。不要在共享配置里指定主代理、会话 ID 或恢复选项。
+
+```rust,no_run
+use claude_agent_sdk::{AgentDefinition, AgentTask, ClaudeOptions, Message, run_agents};
+use futures_util::StreamExt;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ClaudeOptions::builder()
+        .define_agent("review", AgentDefinition::new("审查代码", "只读检查错误处理"))
+        .define_agent("docs", AgentDefinition::new("核对文档", "核对示例与 API"))
+        .tools(["Read", "Glob", "Grep"])
+        .max_turns(4)
+        .build();
+    let tasks = [AgentTask::new("review", "检查 src/client.rs"),
+                 AgentTask::new("docs", "检查 README.md")];
+    let mut stream = run_agents(tasks, options, 2)?;
+    while let Some(event) = stream.next().await {
+        match event.message {
+            Ok(Message::Result(r)) => println!("任务 {} 失败标记 {}", event.index, r.is_error),
+            Err(e) => eprintln!("任务 {} 出错 {}", event.index, e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+- `skills(["report", "plugin:review"])` 添加相应的 `Skill(name)` 允许规则。`all_skills()` 允许全部已发现的技能。默认从用户和项目配置发现技能，显式 `setting_sources` 优先。限制内置工具时记得包含 `Skill`。
+- `plugin_dir(path)` 可多次加载可信本地插件目录或 zip。`add_dir(path)` 允许 CLI 访问额外目录。插件可执行代码，请核对来源。
+- `sandbox(SandboxSettings::enabled())` 请求启用 CLI 沙箱，默认要求启动成功，保留 Bash 审批。网络和文件系统规则通过 `SandboxNetworkConfig`、`SandboxFilesystemConfig` 设置。与 `settings(json)` 合并时保留已有列表。实际隔离取决于 CLI 和操作系统，见[沙箱说明](https://code.claude.com/docs/en/sandboxing)。
+- `fallback_model("sonnet,haiku")` 指定顺序备用模型，`task_budget(12000)` 提示支持的模型安排任务 Token 用量，费用上限另用 `max_budget_usd`。`betas(["context-1m-2025-08-07"])` 请求服务端支持的 Beta 功能。
+
 ## 进程内工具与结构化输出
 
 用 `McpServer::tool` 注册异步函数，再用 `sdk_mcp_server` 加入会话。SDK 负责协商 MCP 版本、列举工具、校验参数并分发调用。下面只开放一个 Rust 工具和 CLI 的结构化输出工具。
@@ -197,6 +257,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - 本地分支包含指定的截止消息，生成新的会话与消息 UUID。也可以在下次启动时使用 `.resume(id).fork_session(true)` 或 `.continue_conversation(true).fork_session(true)`。用 `.session_id(uuid)` 给新会话或新分支指定 UUID。
 - 先关闭写入该记录的客户端。`delete_session(id, Some(&cwd))` 永久删除主记录。如需同时清除同名目录中的子代理记录和工具输出，改用 `delete_session_with_subagents`。两者都保留文件备份。跨项目查找遇到重复 UUID 会拒绝操作。使用 `.no_session_persistence(true)` 时不应依赖后续恢复。
 
+用 `session_name("标题")` 设置启动名称。关闭写入进程后，调用 `store.rename_session(id, "新标题", Some(&cwd))?` 或 `store.tag_session(id, Some("待复核"), Some(&cwd))?` 追加元数据。标签传 `None` 即可清除。
+
+### 外部会话存储
+
+`session_store` 接受 `Arc<dyn ExternalSessionStore>`。实现 `append` 和 `load` 可接入数据库或对象存储。按 `SessionKey` 的项目、会话 UUID 和子路径隔离数据。按顺序追加，按 UUID 去重，保留所有不含 UUID 的元数据。请像保护原始提示词一样保护这些记录。
+
+```rust
+use claude_agent_sdk::{ClaudeOptions, InMemorySessionStore};
+use std::sync::Arc;
+
+let store = Arc::new(InMemorySessionStore::new());
+let base = ClaudeOptions::builder().session_store(store.clone());
+let first = base.clone().build();
+// 首轮完成后，用 result.session_id 和相同工作目录恢复。
+let resume = |id: String| base.resume(id).build();
+```
+
+新会话保留本地记录并通过 CLI 的 `--session-mirror` 复制到存储。SDK 在交付结果前等待已收到的批次完成，读写沿用 `request_timeout`，失败会报错，不自动重试。外部存储与关闭持久化、文件检查点互斥。
+
+按 UUID 恢复时，缺失记录会报错。`continue_conversation(true)` 需要实现 `list_sessions`，按修改时间选择最新会话，列表为空时新建。实现 `list_subkeys` 可恢复子代理记录。恢复使用独立临时配置目录，退出后清理，不复制用户凭据和设置，请通过子进程环境提供必要配置。`InMemorySessionStore` 仅适用于测试和进程内使用。详见[外部存储协议](https://code.claude.com/docs/en/agent-sdk/session-storage)。
+
 ## 文件检查点
 
 启动时调用 `.enable_file_checkpointing(true)`，SDK 会为 CLI 开启检查点并请求回放用户消息。从 `Message::User` 取 `checkpoint_id()`，保存要回退到的那条提示词的 UUID。工具结果和子代理消息不会被当作检查点。读完本轮后，用保持连接的客户端预览并按需执行恢复。
@@ -248,10 +329,12 @@ async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
 | `initialize_timeout` | 默认沿用请求超时，可为需要较长启动时间的 MCP 服务单独设置。 |
 | `idle_timeout` | 默认关闭。设置后限制 `query` 或 `receive_response` 等待下一条消息的时间。会话读超时后可以继续接收、请求中断或关闭。 |
 | `shutdown_timeout` | 默认 5 秒。先结束 stdin，超时后强制终止并返回错误。另有同样时长的管道排空上限。 |
-| `message_buffer_capacity` | 默认 4096 条应用消息。超限会报告 `BufferFull` 并结束连接，避免阻塞控制消息。单条 NDJSON 使用动态缓冲区，内存消耗随消息长度增长。 |
+| `message_buffer_capacity` | 默认 4096 条应用消息。默认满队列会报告 `BufferFull` 并结束连接。单条消息占用随长度增长。 |
+| `message_backpressure` | 可选。队列满后按每条消息的时限等待空位，超时返回 `Timeout`。等待期间可处理紧随其后的控制帧，遇到下一条应用消息时暂停读管道，请保持消费者运行。 |
+| `callback_timeout` | 默认无本地上限。限制审批、Hook 和进程内 MCP 异步回调。逐个 Hook 设置的时限优先。 |
 | `stderr` | 独立任务按行交给同步回调。回调应快速返回。默认持续排空且不打印。 |
 
-Windows 批处理启动器会再次解释参数，SDK 拒绝含引号、换行或危险展开字符的批处理参数。涉及复杂系统提示词或 JSON 配置时请用 `cli_path` 指向原生 `claude.exe`。用户提示词始终通过 stdin 发送。
+Windows 下优先使用原生 `claude.exe`。识别到标准 npm 或 pnpm 的 Claude 启动器时，直接运行其原生文件或通过 Node 运行对应脚本。普通 `.cmd`、`.bat` 拒绝引号、换行及危险展开字符。命令行过长时系统提示词、追加提示词、MCP 和设置可转存临时文件，进程退出后清理。仍超限会明确报错。用户提示词始终通过 stdin 发送。
 
 `Error` 区分找不到 CLI、启动失败、进程异常退出、JSON 和协议错误、拒绝控制请求及超时。CLI 正常返回的失败轮次仍是 `Message::Result`，应检查 `is_error`。超时不保证已经写出的操作尚未执行。
 
@@ -266,6 +349,16 @@ Windows 批处理启动器会再次解释参数，SDK 拒绝含引号、换行�
 - `src/client.rs`、`src/options.rs` 和 `src/error.rs` 提供公开 API、配置和错误类型。
 
 字段以 [Claude Code CLI 参考](https://code.claude.com/docs/en/cli-reference)、[Python SDK 控制协议实现](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/query.py)、[TypeScript SDK 权限说明](https://code.claude.com/docs/en/agent-sdk/typescript)、[流式输出](https://code.claude.com/docs/en/agent-sdk/streaming-output) 和 [Hooks 参考](https://code.claude.com/docs/en/hooks) 为依据。控制帧属于 CLI 与 SDK 间的实现协议，升级后建议重跑本机联调。
+
+## 版本与发布
+
+采用 [MIT 许可证](LICENSE)。最低 Rust 版本为 1.95。版本号以 `Cargo.toml` 为准，同步更新锁文件和 `CHANGELOG.md`。在干净工作区执行以下命令只做发布预演。
+
+```sh
+cargo publish --locked --dry-run --registry crates-io -p claude-agent-sdk-stdio
+```
+
+GitHub Actions 在 Linux、Windows 和 macOS 检查格式、Clippy、测试和文档，并在最低 Rust 版本上验证打包。正式发布需要在 GitHub 的 `crates-io` 环境配置受保护的发布凭据 `CRATES_IO_TOKEN`，选择对应的 `v版本号` 标签手动运行 Publish to crates.io，输入不带 v 的版本号。工作流核对版本、标签与变更记录，执行预演后上传。普通提交和标签推送只运行 CI。
 
 ## 验证与运行
 

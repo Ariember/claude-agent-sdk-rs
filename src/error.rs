@@ -47,6 +47,10 @@ pub enum Error {
     #[error("protocol error: {0}")]
     Protocol(&'static str),
 
+    /// Adapter errors are redacted because they may contain backend credentials.
+    #[error("external session store failed during {operation}")]
+    SessionStore { operation: &'static str },
+
     #[error("invalid JSON at line {line}, column {column} ({category:?})")]
     Json {
         line: usize,

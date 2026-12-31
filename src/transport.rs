@@ -18,6 +18,9 @@ use tokio::{
 
 use crate::{ClaudeOptions, Error, Result, error::deadline, options::StderrCallback};
 
+#[cfg(windows)]
+mod windows;
+
 fn executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
@@ -31,15 +34,14 @@ fn executable(path: &Path) -> bool {
     metadata.is_file()
 }
 
+#[cfg(windows)]
+fn find_in(dir: &Path, name: &Path) -> Option<PathBuf> {
+    windows::find_in(dir, name)
+}
+
+#[cfg(not(windows))]
 fn find_in(dir: &Path, name: &Path) -> Option<PathBuf> {
     let path = dir.join(name);
-    #[cfg(windows)]
-    if path.extension().is_none() {
-        return ["exe", "cmd"]
-            .into_iter()
-            .map(|ext| path.with_extension(ext))
-            .find(|p| executable(p));
-    }
     executable(&path).then_some(path)
 }
 
@@ -48,6 +50,9 @@ fn discover(options: &ClaudeOptions) -> Result<PathBuf> {
         .cli_path
         .as_deref()
         .unwrap_or_else(|| Path::new("claude"));
+    if name.as_os_str().is_empty() {
+        return Err(Error::CliNotFound(name.to_owned()));
+    }
     if options.cli_path.is_some()
         && (name.is_absolute() || name.components().count() > 1 || name.is_file())
     {
@@ -83,7 +88,7 @@ fn discover(options: &ClaudeOptions) -> Result<PathBuf> {
         }
         for dir in dirs {
             if let Some(found) = find_in(&dir, name) {
-                return Ok(found);
+                return Ok(std::path::absolute(found)?);
             }
         }
     }
@@ -196,22 +201,18 @@ impl Transport {
     {
         let path = discover(options)?;
         let args = options.args();
-        let mut command = Command::new(&path);
         #[cfg(windows)]
-        {
-            // Rust invokes .cmd files through cmd.exe. Reject arguments that are
-            // ambiguous after a batch shim forwards them using %*.
-            if is_batch(&path)
-                && args
-                    .iter()
-                    .any(|s| s.contains(['\r', '\n', '"', '%', '!', '&', '|', '<', '>', '^']))
-            {
-                return Err(Error::InvalidOption(
-                    "unsafe batch-file argument, specify the native claude.exe",
-                ));
-            }
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
+        let windows::PreparedLaunch {
+            program,
+            args,
+            temp_files,
+        } = windows::prepare_launch(&path, args, options)?;
+        #[cfg(not(windows))]
+        let program = path;
+
+        let mut command = Command::new(&program);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         command
             .args(args)
             .stdin(Stdio::piped())
@@ -232,7 +233,7 @@ impl Transport {
         }
 
         let mut child = command.spawn().map_err(|source| Error::Spawn {
-            path: path.clone(),
+            path: program.clone(),
             source: source.into(),
         })?;
         let pid = child.id().ok_or(Error::Closed)?;
@@ -250,8 +251,20 @@ impl Transport {
         let reader = read(Frames::new(stdout), writer.clone());
         workers.spawn(async move { reader.await.map(|()| Pipe::Stdout) });
         let grace = options.shutdown_timeout;
+        let restore_dir = options.restore_dir.clone();
         tokio::spawn(async move {
-            let outcome = supervise(child, workers, stop, finish, grace, &path).await;
+            let outcome = supervise(
+                #[cfg(windows)]
+                temp_files,
+                child,
+                workers,
+                stop,
+                finish,
+                grace,
+                &program,
+            )
+            .await;
+            drop(restore_dir);
             finished.send_replace(Some(outcome));
         });
         Ok(Self {
@@ -302,15 +315,9 @@ impl Transport {
     }
 }
 
-#[cfg(windows)]
-fn is_batch(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-}
-
 async fn terminate(child: &mut Child, _path: &Path) -> Result<()> {
     #[cfg(windows)]
-    if is_batch(_path)
+    if windows::is_batch(_path)
         && let (Some(root), Some(pid)) = (env::var_os("SystemRoot"), child.id())
     {
         // Killing cmd.exe alone can leave the process run by a .cmd shim alive.
@@ -337,6 +344,7 @@ async fn terminate(child: &mut Child, _path: &Path) -> Result<()> {
 // Reap the process exactly once. On normal exit, drain the pipes before publishing
 // its status so a final result cannot race the exit notification.
 async fn supervise(
+    #[cfg(windows)] _temp_files: Vec<tempfile::TempPath>,
     mut child: Child,
     mut workers: JoinSet<Result<Pipe>>,
     mut stop: watch::Receiver<bool>,

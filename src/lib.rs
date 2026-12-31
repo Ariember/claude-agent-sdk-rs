@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod agents;
 mod callbacks;
 mod client;
 mod control;
@@ -12,13 +13,16 @@ mod runtime;
 mod sessions;
 mod transport;
 
+pub use agents::*;
 pub use callbacks::*;
 pub use client::{ClaudeClient, MessageStream, query};
 pub use error::{ControlError, Error, Result};
 pub use mcp::{McpContent, McpServer, McpToolResult};
 pub use message::*;
 pub use options::{
-    ClaudeOptions, ClaudeOptionsBuilder, Effort, PermissionMode, ThinkingConfig, ThinkingDisplay,
+    ClaudeOptions, ClaudeOptionsBuilder, Effort, PermissionMode, SandboxFilesystemConfig,
+    SandboxNetworkConfig, SandboxRipgrep, SandboxSettings, SettingSource, ThinkingConfig,
+    ThinkingDisplay,
 };
 pub use runtime::{McpServerConfig, McpServerStatus, McpSetServersResult, RewindFilesResult};
 pub use sessions::*;

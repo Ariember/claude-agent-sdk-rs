@@ -8,7 +8,7 @@ publish = false
 serde_json = "1"
 
 [dev-dependencies]
-claude-agent-sdk = { package = "claude-agent-sdk-rs", path = "../.." }
+claude-agent-sdk = { package = "claude-agent-sdk-stdio", path = "../.." }
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

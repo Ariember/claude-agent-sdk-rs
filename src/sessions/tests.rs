@@ -876,3 +876,497 @@ fn parallel_tool_messages_survive_history_and_fork() {
         assert_eq!(msg.message, original.message);
     }
 }
+
+#[test]
+fn rename_session_appends_protocol_entry_last_value_wins_and_preserves_original() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo-proj");
+
+    let path = write_jsonl(
+        &proj,
+        SID_A,
+        &[
+            user_entry(MSG_1, None, SID_A, "Initial prompt"),
+            assistant_entry(MSG_2, Some(MSG_1), SID_A, "Initial reply"),
+            json!({ "type": "tag", "tag": "existing", "sessionId": SID_A }),
+        ],
+    );
+    let original_bytes = fs::read(&path).unwrap();
+
+    // Accepts uppercase canonical UUID and trims whitespace around title.
+    store
+        .rename_session(&SID_A.to_ascii_uppercase(), "  First Title  ", None)
+        .unwrap();
+    let after_first = fs::read(&path).unwrap();
+    assert!(after_first.starts_with(&original_bytes));
+    let appended = std::str::from_utf8(&after_first[original_bytes.len()..]).unwrap();
+    assert!(appended.ends_with('\n'));
+    assert_eq!(appended.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(appended.trim_end()).unwrap(),
+        json!({
+            "type": "custom-title",
+            "customTitle": "First Title",
+            "sessionId": SID_A,
+        })
+    );
+
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.custom_title.as_deref(), Some("First Title"));
+    assert_eq!(info.summary, "First Title");
+    assert_eq!(info.tag.as_deref(), Some("existing"));
+
+    // Conversation messages remain intact.
+    let msgs = store
+        .get_session_messages(SID_A, SessionQuery::default())
+        .unwrap();
+    assert_eq!(
+        msgs.iter()
+            .filter_map(SessionMessage::text)
+            .collect::<Vec<_>>(),
+        ["Initial prompt", "Initial reply"]
+    );
+
+    // Subsequent rename appends again and last value wins; JSON-special chars stay on one line.
+    store
+        .rename_session(SID_A, "Second \"Quoted\" \\ 标题\nLine 2", None)
+        .unwrap();
+    let after_second = fs::read(&path).unwrap();
+    assert!(after_second.starts_with(&after_first));
+    let second_appended = std::str::from_utf8(&after_second[after_first.len()..]).unwrap();
+    assert_eq!(second_appended.lines().count(), 1);
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(
+        info.custom_title.as_deref(),
+        Some("Second \"Quoted\" \\ 标题\nLine 2")
+    );
+    assert_eq!(info.summary, "Second \"Quoted\" \\ 标题\nLine 2");
+
+    let listed = store.list_sessions(SessionQuery::default()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].custom_title.as_deref(),
+        Some("Second \"Quoted\" \\ 标题\nLine 2")
+    );
+}
+
+#[test]
+fn tag_session_sets_updates_clears_sanitizes_and_preserves_original() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo-proj");
+
+    let path = write_jsonl(
+        &proj,
+        SID_A,
+        &[
+            user_entry(MSG_1, None, SID_A, "Tag test prompt"),
+            json!({ "type": "custom-title", "customTitle": "Pinned", "sessionId": SID_A }),
+        ],
+    );
+    let original_bytes = fs::read(&path).unwrap();
+
+    // Sanitizes invisible Unicode format/bidi characters and trims whitespace.
+    store
+        .tag_session(SID_A, Some("  \u{200B}backend\u{FEFF}\u{202E}  "), None)
+        .unwrap();
+    let after_set = fs::read(&path).unwrap();
+    assert!(after_set.starts_with(&original_bytes));
+    let appended = std::str::from_utf8(&after_set[original_bytes.len()..]).unwrap();
+    assert!(appended.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(appended.trim_end()).unwrap(),
+        json!({
+            "type": "tag",
+            "tag": "backend",
+            "sessionId": SID_A,
+        })
+    );
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.tag.as_deref(), Some("backend"));
+    assert_eq!(info.custom_title.as_deref(), Some("Pinned"));
+
+    // Last tag wins.
+    store
+        .tag_session(SID_A, Some("release/v2 🚀"), None)
+        .unwrap();
+    let after_update = fs::read(&path).unwrap();
+    assert!(after_update.starts_with(&after_set));
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.tag.as_deref(), Some("release/v2 🚀"));
+
+    // Passing None clears the tag by appending {"type":"tag","tag":"","sessionId":...}.
+    store.tag_session(SID_A, None, None).unwrap();
+    let after_clear = fs::read(&path).unwrap();
+    assert!(after_clear.starts_with(&after_update));
+    let cleared_line = std::str::from_utf8(&after_clear[after_update.len()..]).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(cleared_line.trim_end()).unwrap(),
+        json!({
+            "type": "tag",
+            "tag": "",
+            "sessionId": SID_A,
+        })
+    );
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.tag, None);
+    assert_eq!(info.custom_title.as_deref(), Some("Pinned"));
+
+    // Re-tagging after clear works and preserves all earlier bytes.
+    store.tag_session(SID_A, Some("re-tagged"), None).unwrap();
+    let after_retag = fs::read(&path).unwrap();
+    assert!(after_retag.starts_with(&after_clear));
+    let info = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info.tag.as_deref(), Some("re-tagged"));
+}
+
+#[test]
+fn rename_and_tag_handle_missing_trailing_newline_and_large_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo-proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Small transcript without trailing newline.
+    let path_a = proj.join(format!("{SID_A}.jsonl"));
+    let raw_a = serde_json::to_string(&user_entry(MSG_1, None, SID_A, "No newline")).unwrap();
+    assert!(!raw_a.ends_with('\n'));
+    fs::write(&path_a, &raw_a).unwrap();
+
+    store
+        .rename_session(SID_A, "After No Newline", None)
+        .unwrap();
+    let bytes_a = fs::read(&path_a).unwrap();
+    assert!(bytes_a.starts_with(raw_a.as_bytes()));
+    assert_eq!(bytes_a[raw_a.len()], b'\n');
+
+    // Follow-up tag appends cleanly without inserting an extra blank line.
+    store.tag_session(SID_A, Some("clean"), None).unwrap();
+    let content_a = fs::read_to_string(&path_a).unwrap();
+    assert!(content_a.ends_with('\n'));
+    let parsed_lines: Vec<Value> = content_a
+        .lines()
+        .map(|line| {
+            assert!(!line.is_empty(), "unexpected blank line in JSONL");
+            serde_json::from_str(line).unwrap()
+        })
+        .collect();
+    assert_eq!(parsed_lines.len(), 3);
+
+    let info_a = store.get_session_info(SID_A, None).unwrap().unwrap();
+    assert_eq!(info_a.custom_title.as_deref(), Some("After No Newline"));
+    assert_eq!(info_a.tag.as_deref(), Some("clean"));
+    let msgs_a = store
+        .get_session_messages(SID_A, SessionQuery::default())
+        .unwrap();
+    assert_eq!(msgs_a.len(), 1);
+    assert_eq!(msgs_a[0].text(), Some("No newline"));
+
+    // Large transcript (> 2 * METADATA_WINDOW) without trailing newline.
+    let mut large_lines = vec![user_entry(MSG_1, None, SID_B, "Large start")];
+    let padding = "x".repeat(4_096);
+    for i in 0..45 {
+        large_lines.push(json!({
+            "type": "progress",
+            "uuid": format!("bbbbbbbb-bbbb-4bbb-8bbb-{i:012}"),
+            "parentUuid": MSG_1,
+            "data": padding,
+        }));
+    }
+    let path_b = write_jsonl(&proj, SID_B, &large_lines);
+    let mut raw_b = fs::read(&path_b).unwrap();
+    assert_eq!(raw_b.pop(), Some(b'\n'));
+    fs::write(&path_b, &raw_b).unwrap();
+    assert!(raw_b.len() > 2 * transcript::METADATA_WINDOW);
+
+    store.rename_session(SID_B, "Large Renamed", None).unwrap();
+    store.tag_session(SID_B, Some("large-tag"), None).unwrap();
+    let info_b = store.get_session_info(SID_B, None).unwrap().unwrap();
+    assert_eq!(info_b.first_prompt.as_deref(), Some("Large start"));
+    assert_eq!(info_b.custom_title.as_deref(), Some("Large Renamed"));
+    assert_eq!(info_b.tag.as_deref(), Some("large-tag"));
+
+    store.tag_session(SID_B, None, None).unwrap();
+    let info_b = store.get_session_info(SID_B, None).unwrap().unwrap();
+    assert_eq!(info_b.custom_title.as_deref(), Some("Large Renamed"));
+    assert_eq!(info_b.tag, None);
+    assert!(fs::read(&path_b).unwrap().starts_with(&raw_b));
+}
+
+#[test]
+fn rename_and_tag_validate_inputs_missing_ambiguous_empty_corrupt_and_directory_scope() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let workdir_a = tmp.path().join("alpha");
+    let workdir_b = tmp.path().join("beta");
+    fs::create_dir_all(&workdir_a).unwrap();
+    fs::create_dir_all(&workdir_b).unwrap();
+
+    let proj_a = store
+        .projects_dir()
+        .join(sanitize_path_str(&normalize_directory(&workdir_a).unwrap()));
+    let proj_b = store
+        .projects_dir()
+        .join(sanitize_path_str(&normalize_directory(&workdir_b).unwrap()));
+
+    let mut a = user_entry(MSG_1, None, SID_A, "Hi A");
+    let mut b = user_entry(MSG_2, None, SID_A, "Hi B");
+    a["cwd"] = json!(workdir_a);
+    b["cwd"] = json!(workdir_b);
+    let transcript_a = write_jsonl(&proj_a, SID_A, &[a]);
+    let transcript_b = write_jsonl(&proj_b, SID_A, &[b]);
+    let orig_a = fs::read(&transcript_a).unwrap();
+    let orig_b = fs::read(&transcript_b).unwrap();
+
+    // Validation: empty/whitespace titles and tags (including invisible-only Unicode).
+    for bad_title in ["", "   ", "\t\r\n"] {
+        assert!(matches!(
+            store.rename_session(SID_A, bad_title, Some(&workdir_a)),
+            Err(Error::InvalidOption(_))
+        ));
+    }
+    for bad_tag in ["", "   ", "\t\n", "\u{200B}\u{FEFF}\u{202E}\u{E000}"] {
+        assert!(matches!(
+            store.tag_session(SID_A, Some(bad_tag), Some(&workdir_a)),
+            Err(Error::InvalidOption(_))
+        ));
+    }
+
+    // Validation: invalid/traversal session IDs and empty directory.
+    for bad_id in [
+        "../escape",
+        r"..\escape",
+        "not-a-uuid",
+        &format!("{SID_A}.jsonl"),
+    ] {
+        assert!(matches!(
+            store.rename_session(bad_id, "Valid", None),
+            Err(Error::InvalidOption(_))
+        ));
+        assert!(matches!(
+            store.tag_session(bad_id, Some("valid"), None),
+            Err(Error::InvalidOption(_))
+        ));
+        assert!(matches!(
+            store.tag_session(bad_id, None, None),
+            Err(Error::InvalidOption(_))
+        ));
+    }
+    assert!(matches!(
+        store.rename_session(SID_A, "Valid", Some(Path::new(""))),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(matches!(
+        store.tag_session(SID_A, Some("valid"), Some(Path::new(""))),
+        Err(Error::InvalidOption(_))
+    ));
+
+    // Missing session returns NotFound.
+    assert!(matches!(
+        store.rename_session(SID_C, "Missing", None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        store.tag_session(SID_C, Some("missing"), None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+
+    // Empty 0-byte stub transcript returns NotFound and remains empty.
+    let empty_stub = proj_a.join(format!("{SID_C}.jsonl"));
+    fs::write(&empty_stub, "").unwrap();
+    assert!(matches!(
+        store.rename_session(SID_C, "Title", None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        store.tag_session(SID_C, Some("tag"), None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(&empty_stub).unwrap(), b"");
+
+    // Corrupt JSONL transcript fails visibly and is not mutated.
+    let corrupt_path = proj_a.join(format!("{SID_B}.jsonl"));
+    let corrupt_bytes = b"{\"type\":\"user\"}\n{corrupt\n";
+    fs::write(&corrupt_path, corrupt_bytes).unwrap();
+    assert!(matches!(
+        store.rename_session(SID_B, "Title", None),
+        Err(Error::Json { line: 2, .. })
+    ));
+    assert!(matches!(
+        store.tag_session(SID_B, Some("tag"), None),
+        Err(Error::Json { line: 2, .. })
+    ));
+    assert_eq!(fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+    fs::remove_file(&corrupt_path).unwrap();
+
+    // Ambiguous session ID across two projects fails without modifying either file.
+    assert!(matches!(
+        store.rename_session(SID_A, "Ambiguous", None),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(matches!(
+        store.tag_session(SID_A, Some("ambiguous"), None),
+        Err(Error::InvalidOption(_))
+    ));
+    assert_eq!(fs::read(&transcript_a).unwrap(), orig_a);
+    assert_eq!(fs::read(&transcript_b).unwrap(), orig_b);
+
+    // Directory-scoped mutation updates only the matching project's transcript.
+    store
+        .rename_session(SID_A, "Alpha Only", Some(&workdir_a))
+        .unwrap();
+    store
+        .tag_session(SID_A, Some("alpha-tag"), Some(&workdir_a))
+        .unwrap();
+    let info_a = store
+        .get_session_info(SID_A, Some(&workdir_a))
+        .unwrap()
+        .unwrap();
+    assert_eq!(info_a.custom_title.as_deref(), Some("Alpha Only"));
+    assert_eq!(info_a.tag.as_deref(), Some("alpha-tag"));
+    assert_eq!(fs::read(&transcript_b).unwrap(), orig_b);
+
+    // Exact sanitized-name collision (a-b vs a_b) refuses mutation for the wrong directory.
+    let repo = tmp.path().join("a-b");
+    let other = tmp.path().join("a_b");
+    let shared_name = sanitize_path_str(&normalize_directory(&repo).unwrap());
+    assert_eq!(
+        shared_name,
+        sanitize_path_str(&normalize_directory(&other).unwrap())
+    );
+    let mut entry = user_entry(MSG_3, None, SID_B, "private");
+    entry["cwd"] = json!(repo);
+    let collision_path = write_jsonl(&store.projects_dir().join(shared_name), SID_B, &[entry]);
+    let collision_orig = fs::read(&collision_path).unwrap();
+    assert!(matches!(
+        store.rename_session(SID_B, "Wrong", Some(&other)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        store.tag_session(SID_B, Some("wrong"), Some(&other)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(&collision_path).unwrap(), collision_orig);
+}
+
+#[test]
+fn rename_and_tag_refuse_symlinks_and_report_io_failures() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo-proj");
+
+    // Read-only transcript produces a visible I/O error without mutating contents.
+    let ro_path = write_jsonl(&proj, SID_C, &[user_entry(MSG_3, None, SID_C, "Read only")]);
+    let ro_bytes = fs::read(&ro_path).unwrap();
+    let orig_perms = fs::metadata(&ro_path).unwrap().permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&ro_path, ro_perms).unwrap();
+
+    let rename_ro = store.rename_session(SID_C, "Should Fail", None);
+    let tag_ro = store.tag_session(SID_C, Some("should-fail"), None);
+
+    fs::set_permissions(&ro_path, orig_perms).unwrap();
+
+    #[cfg(windows)]
+    {
+        assert!(matches!(rename_ro, Err(Error::Io(_))));
+        assert!(matches!(tag_ro, Err(Error::Io(_))));
+        assert_eq!(fs::read(&ro_path).unwrap(), ro_bytes);
+    }
+    #[cfg(not(windows))]
+    {
+        if rename_ro.is_err() || tag_ro.is_err() {
+            assert!(matches!(rename_ro, Err(Error::Io(_))));
+            assert!(matches!(tag_ro, Err(Error::Io(_))));
+            assert_eq!(fs::read(&ro_path).unwrap(), ro_bytes);
+        }
+    }
+
+    // Symlink transcript file must be rejected and target left untouched.
+    let outside = tmp.path().join("outside-target.jsonl");
+    let outside_content = format!("{}\n", user_entry(MSG_1, None, SID_A, "secret"));
+    fs::write(&outside, &outside_content).unwrap();
+    let link = proj.join(format!("{SID_A}.jsonl"));
+
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&outside, &link);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&outside, &link);
+
+    if let Err(err) = link_res {
+        if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("unexpected symlink error: {err}");
+    }
+
+    assert!(matches!(
+        store.rename_session(SID_A, "Escaped", None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        store.tag_session(SID_A, Some("escaped"), None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), outside_content);
+
+    // Symlink project directory must not be traversed or mutated.
+    let workdir = tmp.path().join("linked-repo");
+    fs::create_dir_all(&workdir).unwrap();
+    let norm = normalize_directory(&workdir).unwrap();
+    let outside_proj = tmp.path().join("outside-proj");
+    let mut entry = user_entry(MSG_2, None, SID_B, "outside proj");
+    entry["cwd"] = json!(norm);
+    let outside_transcript = write_jsonl(&outside_proj, SID_B, &[entry]);
+    let outside_proj_bytes = fs::read(&outside_transcript).unwrap();
+    let linked_proj = store.projects_dir().join(sanitize_path_str(&norm));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_proj, &linked_proj).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside_proj, &linked_proj).unwrap();
+
+    assert!(matches!(
+        store.rename_session(SID_B, "Escaped Dir", Some(&workdir)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        store.tag_session(SID_B, Some("escaped-dir"), Some(&workdir)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        store.rename_session(SID_B, "Unscoped Escaped", None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert!(matches!(
+        store.tag_session(SID_B, Some("unscoped-escaped"), None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+    assert_eq!(fs::read(&outside_transcript).unwrap(), outside_proj_bytes);
+
+    // Symlink projects root must be rejected.
+    let root_tmp = TempDir::new().unwrap();
+    let root_store = SessionStore::new(root_tmp.path());
+    let real_projects = root_tmp.path().join("real-projects");
+    let real_transcript = write_jsonl(
+        &real_projects.join("demo"),
+        SID_B,
+        &[user_entry(MSG_2, None, SID_B, "root link")],
+    );
+    let real_bytes = fs::read(&real_transcript).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_projects, root_store.projects_dir()).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&real_projects, root_store.projects_dir()).unwrap();
+
+    assert!(matches!(
+        root_store.rename_session(SID_B, "Root Link", None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        root_store.tag_session(SID_B, Some("root-link"), None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert_eq!(fs::read(&real_transcript).unwrap(), real_bytes);
+}

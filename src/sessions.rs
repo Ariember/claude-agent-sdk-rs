@@ -2,8 +2,13 @@
 //!
 //! Claude Code persists sessions as append-only JSONL transcripts under
 //! `<config_dir>/projects/<sanitized-cwd>/<session-id>.jsonl`. This module
-//! reads, queries, forks, and deletes those local transcripts using synchronous
-//! standard-library filesystem APIs without spawning the CLI.
+//! reads, queries, renames, tags, forks, and deletes those local transcripts
+//! using synchronous standard-library filesystem APIs without spawning the CLI.
+
+mod external;
+mod mirror;
+pub use external::*;
+pub(crate) use mirror::SessionMirror;
 
 #[cfg(test)]
 mod tests;
@@ -258,6 +263,53 @@ impl SessionStore {
         self.delete(session_id, directory, false)
     }
 
+    /// Append a custom title entry (`type = "custom-title"`) to a local session
+    /// transcript without overwriting existing content. Later entries take precedence.
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+        directory: Option<&Path>,
+    ) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(Error::InvalidOption("session title cannot be empty"));
+        }
+        let file = self
+            .find(session_id, directory)?
+            .ok_or_else(session_not_found)?;
+        file.verify(self)?;
+        transcript::append_custom_title(&file.path, &file.id, title)
+    }
+
+    /// Append a tag entry (`type = "tag"`) to a local session transcript without
+    /// overwriting existing content. Pass `None` to clear the tag; later entries
+    /// take precedence.
+    pub fn tag_session(
+        &self,
+        session_id: &str,
+        tag: Option<&str>,
+        directory: Option<&Path>,
+    ) -> Result<()> {
+        let sanitized = match tag {
+            Some(raw) => {
+                let cleaned = sanitize_tag(raw);
+                if cleaned.is_empty() {
+                    return Err(Error::InvalidOption(
+                        "session tag cannot be empty; pass None to clear",
+                    ));
+                }
+                cleaned
+            }
+            None => String::new(),
+        };
+        let file = self
+            .find(session_id, directory)?
+            .ok_or_else(session_not_found)?;
+        file.verify(self)?;
+        transcript::append_tag(&file.path, &file.id, &sanitized)
+    }
+
     /// Permanently delete the transcript and its sibling UUID directory, including
     /// subagent transcripts and tool output. This leaves file-history backups intact.
     /// Close active writers first. Removal is not atomic: a filesystem error can
@@ -483,6 +535,36 @@ pub(crate) fn parse_strict_uuid(input: &str) -> Result<Uuid> {
     Err(Error::InvalidOption(
         "session or message ID must be a canonical UUID",
     ))
+}
+
+fn sanitize_tag(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| !is_stripped_tag_char(ch))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn is_stripped_tag_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{FDD0}'..='\u{FDEF}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{FFFE}'..='\u{FFFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
 }
 
 fn is_link(meta: &fs::Metadata) -> bool {

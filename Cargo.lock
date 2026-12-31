@@ -89,7 +89,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "claude-agent-sdk-rs"
+name = "claude-agent-sdk-stdio"
 version = "0.1.0"
 dependencies = [
  "futures-util",
@@ -506,7 +506,7 @@ dependencies = [
 name = "mock-claude"
 version = "0.0.0"
 dependencies = [
- "claude-agent-sdk-rs",
+ "claude-agent-sdk-stdio",
  "futures-util",
  "serde_json",
  "tempfile",

@@ -59,6 +59,158 @@ pub fn run() -> bool {
     );
 
     match scenario.as_str() {
+        "mirror" | "restore" | "wrong-project" => {
+            let args: Vec<_> = env::args().collect();
+            assert!(args.iter().any(|s| s == "--session-mirror"));
+            let config = PathBuf::from(env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+            let project = config
+                .join("projects")
+                .join(env::var_os("MOCK_PROJECT").unwrap());
+            let id = env::var("MOCK_SESSION_ID").unwrap();
+            let main = project.join(format!("{id}.jsonl"));
+            let agent = project.join(&id).join("subagents").join("agent-demo.jsonl");
+            if scenario == "restore" {
+                assert!(args.contains(&format!("--resume={id}")));
+                assert!(!args.iter().any(|s| s == "--continue"));
+                assert_eq!(std::fs::read_to_string(&main).unwrap().lines().count(), 3);
+                let row: Value =
+                    serde_json::from_str(&std::fs::read_to_string(agent).unwrap()).unwrap();
+                assert_eq!(row["uuid"], "nested");
+                std::fs::write(
+                    env::var_os("MOCK_MARKER").unwrap(),
+                    config.to_str().unwrap(),
+                )
+                .unwrap();
+            } else {
+                read_frame(&mut input).unwrap();
+                let path = if scenario == "wrong-project" {
+                    config.join("x.jsonl")
+                } else {
+                    main.clone()
+                };
+                for (file, entries) in [
+                    (
+                        path,
+                        json!([{"uuid":"a","message":{"content":"private"}},{"type":"tag","tag":"v1"}]),
+                    ),
+                    (main, json!([{"uuid":"a"},{"type":"tag","tag":"v2"}])),
+                    (agent, json!([{"uuid":"nested"}])),
+                ] {
+                    write_frame(
+                        &mut output,
+                        &json!({"type":"transcript_mirror","filePath":file,"entries":entries}),
+                    );
+                }
+                write_frame(
+                    &mut output,
+                    &json!({
+                        "type":"result","subtype":"success","session_id":id,"is_error":false,"result":"persisted"
+                    }),
+                );
+            }
+            while read_frame(&mut input).is_some() {}
+        }
+        "agents" => {
+            let agent = env::args()
+                .find_map(|s| s.strip_prefix("--agent=").map(str::to_owned))
+                .unwrap();
+            assert_eq!(
+                init["request"]["agents"][&agent]["prompt"],
+                format!("instructions-{agent}")
+            );
+            assert!(env::args().all(|s| !s.contains("instructions-")));
+            let user = read_frame(&mut input).unwrap();
+            let prompt = &user["message"]["content"];
+            super::send_control_request(
+                &mut output,
+                "approval",
+                json!({
+                    "subtype":"can_use_tool", "tool_name":"Read", "input":{"agent":agent, "prompt":prompt}
+                }),
+            );
+            assert_eq!(
+                super::expect_control_response(&mut input, "approval")["behavior"],
+                "allow"
+            );
+            if prompt == "fail" {
+                process::exit(42);
+            }
+            write_frame(
+                &mut output,
+                &json!({
+                    "type":"system","subtype":"status","agent":agent,
+                }),
+            );
+            write_frame(
+                &mut output,
+                &json!({
+                    "type":"result","subtype":"success","session_id":"mock","is_error":false,"result":prompt,
+                }),
+            );
+        }
+        "pressure" => {
+            read_frame(&mut input).unwrap();
+            for n in 1..=2 {
+                write_frame(
+                    &mut output,
+                    &json!({"type":"system","subtype":"status","n":n}),
+                );
+            }
+            let interrupt = read_frame(&mut input).unwrap();
+            let (request_id, subtype, _) = parse_control_request(&interrupt);
+            assert_eq!(subtype, "interrupt");
+            send_control_response(&mut output, request_id, json!({}));
+            for n in 3..=25 {
+                write_frame(
+                    &mut output,
+                    &json!({"type":"system","subtype":"status","n":n}),
+                );
+            }
+        }
+        "deadlines" => {
+            let hooks = &init["request"]["hooks"]["PreToolUse"];
+            assert_eq!(hooks[0]["timeout"], 0.03);
+            assert_eq!(hooks[1]["timeout"], 2.0);
+            read_frame(&mut input).unwrap();
+            let hook = |id: usize| {
+                json!({
+                    "subtype":"hook_callback", "callback_id":hooks[id]["hookCallbackIds"][0],
+                    "input":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{}}
+                })
+            };
+            for (id, request) in [
+                ("hook", hook(0)),
+                (
+                    "approve",
+                    json!({"subtype":"can_use_tool","tool_name":"Read","input":{}}),
+                ),
+                (
+                    "mcp",
+                    json!({"subtype":"mcp_message","server_name":"test","message":{"id":7}}),
+                ),
+            ] {
+                super::send_control_request(&mut output, id, request);
+                let reply = read_frame(&mut input).unwrap();
+                assert_eq!(
+                    reply["response"],
+                    json!({
+                        "subtype":"error", "request_id":id, "error":"SDK callback timed out"
+                    })
+                );
+            }
+            super::send_control_request(&mut output, "long", hook(1));
+            assert_eq!(
+                super::expect_control_response(&mut input, "long"),
+                json!({})
+            );
+            write_frame(
+                &mut output,
+                &json!({
+                    "type":"result","session_id":"mock","subtype":"success","is_error":false,
+                    "result":"completed"
+                }),
+            );
+        }
         "runtime" => super::runtime::controls(&mut input, &mut output),
         "dynamic" => super::runtime::dynamic(&mut input, &mut output),
         "graceful" | "stubborn" | "no-hooks" => {

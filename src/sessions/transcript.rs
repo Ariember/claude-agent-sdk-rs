@@ -3,11 +3,12 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     time::UNIX_EPOCH,
 };
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -415,5 +416,79 @@ pub(super) fn write_fork(
         writeln!(out, "{entry}")?;
     }
     out.flush()?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CustomTitleEntry<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    custom_title: &'a str,
+    session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TagEntry<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    tag: &'a str,
+    session_id: &'a str,
+}
+
+pub(super) fn append_custom_title(path: &Path, session_id: &str, title: &str) -> Result<()> {
+    append_entry(
+        path,
+        &CustomTitleEntry {
+            kind: "custom-title",
+            custom_title: title,
+            session_id,
+        },
+    )
+}
+
+pub(super) fn append_tag(path: &Path, session_id: &str, tag: &str) -> Result<()> {
+    append_entry(
+        path,
+        &TagEntry {
+            kind: "tag",
+            tag,
+            session_id,
+        },
+    )
+}
+
+fn append_entry(path: &Path, entry: &impl Serialize) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT avoids following a reparse point if swapped in.
+        options.custom_flags(0x0020_0000);
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    if super::is_link(&meta) || !meta.is_file() {
+        return Err(super::symlink_or_invalid_error());
+    }
+    if meta.len() == 0 {
+        return Err(super::session_not_found());
+    }
+
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last_byte)?;
+
+    let mut payload = Vec::new();
+    if last_byte[0] != b'\n' {
+        payload.push(b'\n');
+    }
+    serde_json::to_writer(&mut payload, entry)?;
+    payload.push(b'\n');
+
+    file.write_all(&payload)?;
+    file.flush()?;
     Ok(())
 }

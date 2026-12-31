@@ -1,3 +1,10 @@
+mod extensions;
+mod sandbox;
+
+pub use extensions::SettingSource;
+pub(crate) use extensions::{validate_agent_name, validate_skill};
+pub use sandbox::{SandboxFilesystemConfig, SandboxNetworkConfig, SandboxRipgrep, SandboxSettings};
+
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -11,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Error, HookEvent, HookOutput, HookRequest, McpServer, PermissionDecision, Result,
-    ToolPermissionRequest,
+    Error, ExternalSessionStore, HookEvent, HookInput, HookOutput, HookRequest, McpServer,
+    PermissionDecision, Result, ToolPermissionRequest,
 };
 
 /// CLI permission policy. The CLI evaluates its own rules before asking the SDK.
@@ -95,11 +102,13 @@ pub(crate) type StderrCallback = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct Hook {
     pub event: HookEvent,
     pub matcher: Option<String>,
-    pub callback: Callback<HookRequest, HookOutput>,
+    pub timeout: Option<Duration>,
+    pub callback: Callback<HookRequest, std::result::Result<HookOutput, &'static str>>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Handlers {
+    pub timeout: Option<Duration>,
     pub permission: Option<Callback<ToolPermissionRequest, PermissionDecision>>,
     pub hooks: Vec<Hook>,
     pub servers: BTreeMap<String, McpCallback>,
@@ -109,6 +118,7 @@ pub(crate) struct Handlers {
 /// Intentionally does not implement Debug.
 #[derive(Clone)]
 pub struct ClaudeOptions {
+    pub(crate) extensions: extensions::Extensions,
     pub(crate) cli_path: Option<PathBuf>,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) inherit_env: bool,
@@ -126,9 +136,11 @@ pub struct ClaudeOptions {
     tools: Option<Vec<String>>,
     allowed_tools: Vec<String>,
     disallowed_tools: Vec<String>,
-    resume: Option<String>,
+    pub(crate) resume: Option<String>,
+    pub(crate) session_store: Option<Arc<dyn ExternalSessionStore>>,
+    pub(crate) restore_dir: Option<Arc<tempfile::TempDir>>,
     session_id: Option<String>,
-    continue_conversation: bool,
+    pub(crate) continue_conversation: bool,
     fork_session: bool,
     file_checkpointing: bool,
     replay_user_messages: bool,
@@ -142,6 +154,7 @@ pub struct ClaudeOptions {
     pub(crate) shutdown_timeout: Duration,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) message_capacity: usize,
+    pub(crate) backpressure_timeout: Option<Duration>,
     pub(crate) stderr: Option<StderrCallback>,
     pub(crate) handlers: Handlers,
 }
@@ -149,6 +162,7 @@ pub struct ClaudeOptions {
 impl Default for ClaudeOptions {
     fn default() -> Self {
         Self {
+            extensions: extensions::Extensions::default(),
             cli_path: None,
             cwd: None,
             inherit_env: true,
@@ -167,6 +181,8 @@ impl Default for ClaudeOptions {
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             resume: None,
+            session_store: None,
+            restore_dir: None,
             session_id: None,
             continue_conversation: false,
             fork_session: false,
@@ -182,6 +198,7 @@ impl Default for ClaudeOptions {
             shutdown_timeout: Duration::from_secs(5),
             idle_timeout: None,
             message_capacity: 4096,
+            backpressure_timeout: None,
             stderr: None,
             handlers: Handlers::default(),
         }
@@ -207,15 +224,37 @@ impl ClaudeOptions {
     }
 
     fn simple_mode(&self) -> bool {
-        let value = match self.env_override("CLAUDE_CODE_SIMPLE") {
-            Some(value) => value.clone(),
-            None if self.inherit_env => std::env::var_os("CLAUDE_CODE_SIMPLE"),
-            None => None,
-        };
-        self.bare || value.as_deref().is_some_and(is_env_truthy)
+        self.bare
+            || self
+                .child_env("CLAUDE_CODE_SIMPLE")
+                .as_deref()
+                .is_some_and(is_env_truthy)
+    }
+
+    pub(crate) fn set_env(&mut self, key: OsString, value: Option<OsString>) {
+        #[cfg(windows)]
+        self.env.retain(|name, _| !name.eq_ignore_ascii_case(&key));
+        self.env.insert(key, value);
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        self.extensions.validate()?;
+        if self.session_store.is_some() {
+            if self.no_session_persistence
+                || self.file_checkpointing
+                || self
+                    .child_env(FILE_CHECKPOINTING_ENV)
+                    .as_deref()
+                    .is_some_and(is_env_truthy)
+            {
+                return Err(Error::InvalidOption(
+                    "session_store requires persistence without file checkpointing",
+                ));
+            }
+            if let Some(id) = &self.resume {
+                crate::sessions::parse_strict_uuid(id)?;
+            }
+        }
         // Claude Code 2.1.358 acknowledges hook registration under --bare
         // but skips the callbacks during actual tool execution.
         if !self.handlers.hooks.is_empty() && self.simple_mode() {
@@ -225,6 +264,20 @@ impl ClaudeOptions {
         }
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.message_capacity) {
             return Err(Error::InvalidOption("invalid message buffer capacity"));
+        }
+        for duration in self
+            .handlers
+            .hooks
+            .iter()
+            .filter_map(|hook| hook.timeout)
+            .chain(self.handlers.timeout)
+            .chain(self.backpressure_timeout)
+        {
+            if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+                return Err(Error::InvalidOption(
+                    "invalid callback or backpressure timeout",
+                ));
+            }
         }
         if self.max_turns == Some(0) {
             return Err(Error::InvalidOption("max_turns must be positive"));
@@ -298,6 +351,14 @@ impl ClaudeOptions {
         Ok(())
     }
 
+    pub(crate) fn child_env(&self, key: &str) -> Option<OsString> {
+        match self.env_override(key) {
+            Some(value) => value.clone(),
+            None if self.inherit_env => std::env::var_os(key),
+            None => None,
+        }
+    }
+
     pub(crate) fn args(&self) -> Vec<String> {
         let mut args = [
             "--print",
@@ -316,6 +377,7 @@ impl ClaudeOptions {
             ("--include-partial-messages", self.partial_messages),
             ("--include-hook-events", self.hook_events),
             ("--no-session-persistence", self.no_session_persistence),
+            ("--session-mirror", self.session_store.is_some()),
             ("--bare", self.bare),
             ("--strict-mcp-config", self.strict_mcp_config),
             ("--continue", self.continue_conversation),
@@ -376,13 +438,12 @@ impl ClaudeOptions {
         if let Some(tools) = &self.tools {
             args.push(format!("--tools={}", tools.join(",")));
         }
-        for (flag, tools) in [
-            ("--allowedTools", &self.allowed_tools),
-            ("--disallowedTools", &self.disallowed_tools),
-        ] {
-            if !tools.is_empty() {
-                args.push(format!("{flag}={}", tools.join(",")));
-            }
+        self.extensions.args(&mut args, &self.allowed_tools);
+        if !self.disallowed_tools.is_empty() {
+            args.push(format!(
+                "--disallowedTools={}",
+                self.disallowed_tools.join(",")
+            ));
         }
         if !self.handlers.servers.is_empty() {
             let servers: serde_json::Map<_, _> = self
@@ -423,22 +484,14 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    fn set_env(&mut self, key: OsString, value: Option<OsString>) {
-        #[cfg(windows)]
-        self.0
-            .env
-            .retain(|name, _| !name.eq_ignore_ascii_case(&key));
-        self.0.env.insert(key, value);
-    }
-
     /// Override one child variable, leaving the parent environment unchanged.
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
-        self.set_env(key.into(), Some(value.into()));
+        self.0.set_env(key.into(), Some(value.into()));
         self
     }
 
     pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
-        self.set_env(key.into(), None);
+        self.0.set_env(key.into(), None);
         self
     }
 
@@ -524,6 +577,13 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Mirror transcript batches to an adapter. Resume uses the supplied
+    /// store as its source of truth and never overwrites a local transcript.
+    pub fn session_store(mut self, store: Arc<dyn ExternalSessionStore>) -> Self {
+        self.0.session_store = Some(store);
+        self
+    }
+
     /// Continue the most recent conversation in the working directory.
     /// Mutually exclusive with `resume`.
     pub fn continue_conversation(mut self, enabled: bool) -> Self {
@@ -601,10 +661,23 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Pending application frames. Overflow terminates the connection so a slow
-    /// consumer cannot silently lose data or stall control traffic.
+    /// Maximum queued application frames. By default overflow fails the connection.
     pub fn message_buffer_capacity(mut self, capacity: usize) -> Self {
         self.0.message_capacity = capacity;
+        self
+    }
+
+    /// Allow a full inbox to apply bounded backpressure. When the consumer
+    /// stalls longer than this per-frame deadline, the connection fails.
+    pub fn message_backpressure(mut self, timeout: Duration) -> Self {
+        self.0.backpressure_timeout = Some(timeout);
+        self
+    }
+
+    /// Bound permission, hook and in-process MCP callbacks independently of
+    /// stdin writes. A hook's own deadline takes precedence. Off by default.
+    pub fn callback_timeout(mut self, timeout: Duration) -> Self {
+        self.0.handlers.timeout = Some(timeout);
         self
     }
 
@@ -626,15 +699,71 @@ impl ClaudeOptionsBuilder {
     }
 
     /// Register a hook for the event and an optional CLI matcher. Repeat for multiple hooks.
-    pub fn hook<F, Fut>(mut self, event: HookEvent, matcher: Option<&str>, callback: F) -> Self
+    pub fn hook<F, Fut>(self, event: HookEvent, matcher: Option<&str>, callback: F) -> Self
     where
         F: Fn(HookRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HookOutput> + Send + 'static,
+    {
+        self.register_hook(event, matcher, None, move |request| Ok(callback(request)))
+    }
+
+    /// Override the callback timeout for just this matcher. Also advertised
+    /// to the CLI in the initialize handshake, in seconds.
+    pub fn hook_with_timeout<F, Fut>(
+        self,
+        event: HookEvent,
+        matcher: Option<&str>,
+        timeout: Duration,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(HookRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HookOutput> + Send + 'static,
+    {
+        self.register_hook(event, matcher, Some(timeout), move |request| {
+            Ok(callback(request))
+        })
+    }
+
+    /// Dispatch a parsed event. Malformed inputs return a protocol error to
+    /// the CLI without running user code. Use None to inherit callback_timeout.
+    pub fn typed_hook<F, Fut>(
+        self,
+        event: HookEvent,
+        matcher: Option<&str>,
+        timeout: Option<Duration>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(HookInput) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = HookOutput> + Send + 'static,
+    {
+        self.register_hook(event, matcher, timeout, move |request| {
+            HookInput::try_from(request.input)
+                .map(&callback)
+                .map_err(|_| "invalid typed hook input")
+        })
+    }
+
+    fn register_hook<F, Fut>(
+        mut self,
+        event: HookEvent,
+        matcher: Option<&str>,
+        timeout: Option<Duration>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(HookRequest) -> std::result::Result<Fut, &'static str> + Send + Sync + 'static,
         Fut: Future<Output = HookOutput> + Send + 'static,
     {
         self.0.handlers.hooks.push(Hook {
             event,
             matcher: matcher.map(str::to_owned),
-            callback: Arc::new(move |r| Box::pin(callback(r))),
+            timeout,
+            callback: Arc::new(move |r| {
+                let output = callback(r);
+                Box::pin(async move { Ok(output?.await) })
+            }),
         });
         self
     }
@@ -664,7 +793,7 @@ impl ClaudeOptionsBuilder {
 
     pub fn build(mut self) -> ClaudeOptions {
         if self.0.file_checkpointing && self.0.env_override(FILE_CHECKPOINTING_ENV).is_none() {
-            self.set_env(
+            self.0.set_env(
                 OsString::from(FILE_CHECKPOINTING_ENV),
                 Some(OsString::from("1")),
             );

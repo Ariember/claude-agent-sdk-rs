@@ -4,9 +4,13 @@ default-members = [".", "tests/offline"]
 resolver = "3"
 
 [package]
-name = "claude-agent-sdk-rs"
+name = "claude-agent-sdk-stdio"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = ["crates-io"]
+include = ["src/**", "examples/**", "tests/real_cli.rs", "tests/support/**", "README.md", "LICENSE", "CHANGELOG.md", "Cargo.toml", "Cargo.lock"]
 description = "Unofficial async Rust SDK for the local Claude Code CLI"
 readme = "README.md"
 keywords = ["claude", "agent", "sdk", "tokio"]

@@ -1,11 +1,17 @@
 //! Strongly typed callback request and response types for tool permissions and hooks.
 
+mod input;
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+pub use input::*;
 
 /// Incoming control request for tool permission checks (`subtype = "can_use_tool"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,69 +143,15 @@ impl PermissionDecision {
     }
 }
 
-/// Lifecycle hook event names supported by the Claude Code control protocol.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum HookEvent {
-    PreToolUse,
-    PostToolUse,
-    PostToolUseFailure,
-    UserPromptSubmit,
-    Stop,
-    SubagentStart,
-    SubagentStop,
-    PreCompact,
-    Notification,
-    PermissionRequest,
-    SessionStart,
-    SessionEnd,
-    /// Forward-compatible variant for unrecognized hook event names.
-    Other(String),
-}
-
-impl HookEvent {
-    /// Returns the wire-format string name of this hook event.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::PreToolUse => "PreToolUse",
-            Self::PostToolUse => "PostToolUse",
-            Self::PostToolUseFailure => "PostToolUseFailure",
-            Self::UserPromptSubmit => "UserPromptSubmit",
-            Self::Stop => "Stop",
-            Self::SubagentStart => "SubagentStart",
-            Self::SubagentStop => "SubagentStop",
-            Self::PreCompact => "PreCompact",
-            Self::Notification => "Notification",
-            Self::PermissionRequest => "PermissionRequest",
-            Self::SessionStart => "SessionStart",
-            Self::SessionEnd => "SessionEnd",
-            Self::Other(name) => name.as_str(),
-        }
-    }
-}
-
 impl From<&str> for HookEvent {
     fn from(value: &str) -> Self {
-        match value {
-            "PreToolUse" => Self::PreToolUse,
-            "PostToolUse" => Self::PostToolUse,
-            "PostToolUseFailure" => Self::PostToolUseFailure,
-            "UserPromptSubmit" => Self::UserPromptSubmit,
-            "Stop" => Self::Stop,
-            "SubagentStart" => Self::SubagentStart,
-            "SubagentStop" => Self::SubagentStop,
-            "PreCompact" => Self::PreCompact,
-            "Notification" => Self::Notification,
-            "PermissionRequest" => Self::PermissionRequest,
-            "SessionStart" => Self::SessionStart,
-            "SessionEnd" => Self::SessionEnd,
-            other => Self::Other(other.to_owned()),
-        }
+        Self::from_known(value).unwrap_or_else(|| Self::Other(value.to_owned()))
     }
 }
 
 impl From<String> for HookEvent {
     fn from(value: String) -> Self {
-        Self::from(value.as_str())
+        Self::from_known(&value).unwrap_or(Self::Other(value))
     }
 }
 
@@ -244,6 +196,15 @@ pub struct HookRequest {
 }
 
 impl HookRequest {
+    /// Parses `input` into a strongly typed [`HookInput`].
+    ///
+    /// Known events validate their expected schema and fail with
+    /// [`crate::Error::Protocol`] without leaking untrusted input contents.
+    /// Unrecognized `hook_event_name` values decode into [`HookInput::Unknown`].
+    pub fn typed_input(&self) -> crate::Result<HookInput> {
+        HookInput::try_from(self.input.clone())
+    }
+
     /// Returns `input.hook_event_name` as a string slice, if present.
     pub fn hook_event_name(&self) -> Option<&str> {
         self.input.get("hook_event_name").and_then(Value::as_str)
@@ -485,222 +446,5 @@ impl HookOutput {
     pub fn with_hook_specific_output(mut self, output: HookSpecificOutput) -> Self {
         self.hook_specific_output = Some(output);
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_permission_request_deserializes_can_use_tool_and_extra() {
-        let raw = json!({
-            "subtype": "can_use_tool",
-            "tool_name": "Bash",
-            "input": { "command": "ls -la" },
-            "tool_use_id": "toolu_123",
-            "permission_suggestions": [{ "type": "addRules", "behavior": "allow" }],
-            "blocked_path": "/etc/passwd",
-            "decision_reason": "Sensitive path",
-            "agent_id": "agent_42",
-            "custom_flag": true
-        });
-
-        let req: ToolPermissionRequest = serde_json::from_value(raw).unwrap();
-        assert_eq!(req.tool_name, "Bash");
-        assert_eq!(req.input, json!({ "command": "ls -la" }));
-        assert_eq!(req.tool_use_id.as_deref(), Some("toolu_123"));
-        assert_eq!(req.permission_suggestions.as_ref().map(Vec::len), Some(1));
-        assert_eq!(req.blocked_path.as_deref(), Some("/etc/passwd"));
-        assert_eq!(req.decision_reason.as_deref(), Some("Sensitive path"));
-        assert_eq!(req.agent_id.as_deref(), Some("agent_42"));
-        assert_eq!(req.extra.get("subtype"), Some(&json!("can_use_tool")));
-        assert_eq!(req.extra.get("custom_flag"), Some(&json!(true)));
-    }
-
-    #[test]
-    fn tool_permission_request_rejects_non_object_input_without_leaking() {
-        for invalid in [json!("secret-token"), json!(42), json!([1, 2]), json!(null)] {
-            let raw = json!({
-                "subtype": "can_use_tool",
-                "tool_name": "Bash",
-                "input": invalid
-            });
-            let err = serde_json::from_value::<ToolPermissionRequest>(raw).unwrap_err();
-            assert!(!err.to_string().contains("secret-token"));
-        }
-    }
-
-    #[test]
-    fn permission_decision_allow_into_wire() {
-        let original = json!({ "command": "pwd" });
-        let wire = PermissionDecision::allow()
-            .into_wire(original.clone())
-            .unwrap();
-        assert_eq!(
-            wire,
-            json!({
-                "behavior": "allow",
-                "updatedInput": original
-            })
-        );
-
-        let updated = json!({ "command": "echo ok" });
-        let wire_updated = PermissionDecision::allow_with_input(updated.clone())
-            .into_wire(json!({ "command": "echo original" }))
-            .unwrap();
-        assert_eq!(
-            wire_updated,
-            json!({
-                "behavior": "allow",
-                "updatedInput": updated
-            })
-        );
-    }
-
-    #[test]
-    fn permission_decision_deny_into_wire() {
-        let deny = PermissionDecision::deny("Not permitted")
-            .into_wire(json!({}))
-            .unwrap();
-        assert_eq!(
-            deny,
-            json!({
-                "behavior": "deny",
-                "message": "Not permitted"
-            })
-        );
-        assert!(deny.get("interrupt").is_none());
-
-        let deny_interrupt = PermissionDecision::deny_and_interrupt("Stop now")
-            .into_wire(json!({}))
-            .unwrap();
-        assert_eq!(
-            deny_interrupt,
-            json!({
-                "behavior": "deny",
-                "message": "Stop now",
-                "interrupt": true
-            })
-        );
-    }
-
-    #[test]
-    fn permission_decision_invalid_inputs_return_static_errors() {
-        let err_orig = PermissionDecision::allow()
-            .into_wire(json!("secret-original"))
-            .unwrap_err();
-        assert!(!err_orig.contains("secret-original"));
-
-        let err_updated = PermissionDecision::allow_with_input(json!(["secret-updated"]))
-            .into_wire(json!({}))
-            .unwrap_err();
-        assert!(!err_updated.contains("secret-updated"));
-
-        assert!(PermissionDecision::deny("").into_wire(json!({})).is_err());
-        assert!(
-            PermissionDecision::deny_and_interrupt("   \t\n")
-                .into_wire(json!({}))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn hook_event_roundtrip_and_other_variant() {
-        assert_eq!(HookEvent::PreToolUse.as_str(), "PreToolUse");
-        assert_eq!(HookEvent::PostToolUse.as_str(), "PostToolUse");
-        assert_eq!(HookEvent::Stop.as_str(), "Stop");
-
-        let custom: HookEvent = serde_json::from_value(json!("FutureEvent")).unwrap();
-        assert_eq!(custom, HookEvent::Other("FutureEvent".to_owned()));
-        assert_eq!(custom.as_str(), "FutureEvent");
-        assert_eq!(serde_json::to_value(&custom).unwrap(), json!("FutureEvent"));
-
-        let known: HookEvent = serde_json::from_value(json!("PreToolUse")).unwrap();
-        assert_eq!(known, HookEvent::PreToolUse);
-        assert_eq!(serde_json::to_value(&known).unwrap(), json!("PreToolUse"));
-    }
-
-    #[test]
-    fn hook_request_deserializes_and_exposes_accessors() {
-        let raw = json!({
-            "subtype": "hook_callback",
-            "callback_id": "hook_0",
-            "tool_use_id": "toolu_top",
-            "input": {
-                "hook_event_name": "PreToolUse",
-                "session_id": "sess_1",
-                "cwd": "E:/code",
-                "transcript_path": "/tmp/transcript.jsonl",
-                "permission_mode": "default",
-                "tool_name": "Write",
-                "tool_input": { "file_path": "a.rs" },
-                "tool_use_id": "toolu_inner"
-            }
-        });
-
-        let req: HookRequest = serde_json::from_value(raw).unwrap();
-        assert_eq!(req.callback_id, "hook_0");
-        assert_eq!(req.tool_use_id.as_deref(), Some("toolu_top"));
-        assert_eq!(req.hook_event_name(), Some("PreToolUse"));
-        assert_eq!(req.hook_event(), Some(HookEvent::PreToolUse));
-        assert_eq!(req.tool_name(), Some("Write"));
-        assert_eq!(req.tool_input(), Some(&json!({ "file_path": "a.rs" })));
-        assert_eq!(req.session_id(), Some("sess_1"));
-        assert_eq!(req.cwd(), Some("E:/code"));
-        assert_eq!(req.transcript_path(), Some("/tmp/transcript.jsonl"));
-        assert_eq!(req.permission_mode(), Some("default"));
-        assert_eq!(req.effective_tool_use_id(), Some("toolu_top"));
-        assert_eq!(req.extra.get("subtype"), Some(&json!("hook_callback")));
-    }
-
-    #[test]
-    fn hook_output_serializes_default_deny_block_and_builders() {
-        assert_eq!(
-            serde_json::to_value(HookOutput::default()).unwrap(),
-            json!({})
-        );
-
-        assert_eq!(
-            serde_json::to_value(HookOutput::deny("Blocked by policy")).unwrap(),
-            json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": "Blocked by policy"
-                }
-            })
-        );
-
-        assert_eq!(
-            serde_json::to_value(HookOutput::block("Cannot stop yet")).unwrap(),
-            json!({
-                "decision": "block",
-                "reason": "Cannot stop yet"
-            })
-        );
-
-        let complex = HookOutput::allow_with_input(json!({ "command": "echo safe" }))
-            .with_additional_context(HookEvent::PreToolUse, "Sanitized command")
-            .with_continue(true)
-            .with_stop_reason("manual")
-            .with_suppress_output(true)
-            .with_system_message("Checked");
-
-        assert_eq!(
-            serde_json::to_value(complex).unwrap(),
-            json!({
-                "continue": true,
-                "suppressOutput": true,
-                "stopReason": "manual",
-                "systemMessage": "Checked",
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "allow",
-                    "updatedInput": { "command": "echo safe" },
-                    "additionalContext": "Sanitized command"
-                }
-            })
-        );
     }
 }
