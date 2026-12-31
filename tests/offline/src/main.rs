@@ -351,19 +351,19 @@ fn run_permissions_scenario<R: BufRead, W: Write>(state: &State, reader: &mut R,
             "perm-1",
             "Read",
             "a",
-            json!({ "behavior": "allow", "updatedInput": { "value": 1 } }),
+            json!({ "behavior": "allow", "toolUseID": "a", "updatedInput": { "value": 1 } }),
         ),
         (
             "perm-2",
             "Write",
             "b",
-            json!({ "behavior": "allow", "updatedInput": { "value": 2 } }),
+            json!({ "behavior": "allow", "toolUseID": "b", "updatedInput": { "value": 2 } }),
         ),
         (
             "perm-3",
             "Bash",
             "c",
-            json!({ "behavior": "deny", "message": "blocked" }),
+            json!({ "behavior": "deny", "toolUseID": "c", "message": "blocked" }),
         ),
     ];
 

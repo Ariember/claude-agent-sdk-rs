@@ -121,6 +121,31 @@ pub fn run() -> bool {
             }
             while read_frame(&mut input).is_some() {}
         }
+        "permissions-unattended" => {
+            let args: Vec<_> = env::args().collect();
+            assert!(args.iter().any(|arg| arg == "--permission-prompts=none"));
+            assert!(args.iter().any(|arg| arg == "--permission-mode=auto"));
+            assert_eq!(
+                init["request"]["toolAliases"],
+                json!({"Read":"mcp__demo__read"})
+            );
+            read_frame(&mut input).unwrap();
+            // A peer which prompts anyway must not reach the approval callback.
+            super::send_control_request(
+                &mut output,
+                "approve",
+                json!({"subtype":"can_use_tool","tool_name":"Read","input":{}, "tool_use_id":"call_1"}),
+            );
+            let reply = super::expect_control_response(&mut input, "approve");
+            assert_eq!(reply["toolUseID"], "call_1");
+            assert_eq!(reply["behavior"], "deny");
+            assert_eq!(reply["decisionClassification"], "config");
+            assert!(reply["message"].as_str().is_some_and(|s| !s.is_empty()));
+            write_frame(
+                &mut output,
+                &json!({"type":"result","subtype":"success","session_id":"mock","is_error":false,"result":"denied"}),
+            );
+        }
         "permissions-update" => {
             read_frame(&mut input).unwrap();
             for id in ["persist", "invalid"] {
@@ -136,6 +161,7 @@ pub fn run() -> bool {
                         super::expect_control_response(&mut input, id),
                         json!({
                             "behavior":"allow", "updatedInput":{"path":"README.md"},
+                            "decisionClassification":"user_permanent", "toolUseID":"persist",
                             "updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Read","ruleContent":"README.md"}],"behavior":"allow","destination":"localSettings"}]
                         })
                     );

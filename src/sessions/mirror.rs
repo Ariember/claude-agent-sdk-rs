@@ -24,8 +24,8 @@ use super::{
 use crate::{ClaudeOptions, Error, Message, Result, SystemMessage};
 
 const MAX_QUEUED_BATCHES: usize = 64;
-const DEFAULT_MAX_PENDING_ENTRIES: usize = 500;
-const DEFAULT_MAX_PENDING_BYTES: usize = 1 << 20;
+pub(super) const DEFAULT_MAX_PENDING_ENTRIES: usize = 500;
+pub(super) const DEFAULT_MAX_PENDING_BYTES: usize = 1 << 20;
 const DEFAULT_RETRY_MAX_ATTEMPTS: usize = 3;
 const DEFAULT_RETRY_BACKOFF: [Duration; 2] =
     [Duration::from_millis(200), Duration::from_millis(800)];

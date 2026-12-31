@@ -170,6 +170,7 @@ pub(crate) struct PromptLedger {
     pending: VecDeque<PendingPrompt>,
     progress: InterruptPoint,
     interrupted: Option<Interrupted>,
+    interrupted_result: bool,
     idle: bool,
     written_at_last_answer: u64,
     results_list_prompts: bool,
@@ -178,6 +179,7 @@ pub(crate) struct PromptLedger {
 impl PromptLedger {
     pub fn record(&mut self, uuid: String) {
         self.finish_interrupt();
+        self.interrupted_result = false;
         self.pending.push_back(PendingPrompt {
             uuid,
             finished: false,
@@ -213,6 +215,11 @@ impl PromptLedger {
             self.pending
                 .retain(|entry| !cancelled.contains(&entry.uuid));
         }
+        // The consumer can have received the interrupted result already,
+        // before the control request was acknowledged.
+        self.interrupted_result = point.prompts == self.progress.prompts
+            && self.progress.results > point.results
+            && self.pending.is_empty();
         if point.prompts == self.progress.prompts && point.results == self.progress.results {
             // A legacy peer says nothing about the queue. Only the prompt
             // at its head can be retired by an idle without a result.
@@ -251,7 +258,7 @@ impl PromptLedger {
 
     pub fn account_result(&mut self, result: &ResultMessage) -> bool {
         self.progress.results += 1;
-        self.interrupted = None;
+        let interrupted = self.interrupted.take();
         let answered = if let Some(ids) = result_prompt_uuids(result) {
             self.results_list_prompts = true;
             let before = self.pending.len();
@@ -271,6 +278,8 @@ impl PromptLedger {
             self.written_at_last_answer = self.progress.prompts;
         }
         self.drop_finished();
+        self.interrupted_result = interrupted
+            .is_some_and(|i| i.point.prompts == self.progress.prompts && self.pending.is_empty());
         answered
     }
 
@@ -333,6 +342,7 @@ pub(crate) struct FrameEffect {
 /// from the inbox so turn boundaries stay aligned with consumer progress.
 #[derive(Default)]
 pub(crate) struct TaskState {
+    preserve_agents_on_interrupt: bool,
     active_agents: HashSet<String>,
     active_all: HashSet<String>,
     bg_snapshot_ids: HashSet<String>,
@@ -341,6 +351,13 @@ pub(crate) struct TaskState {
 }
 
 impl TaskState {
+    pub fn new(preserve_agents_on_interrupt: bool) -> Self {
+        Self {
+            preserve_agents_on_interrupt,
+            ..Self::default()
+        }
+    }
+
     pub fn session_state(&self) -> Option<SessionStateKind> {
         self.session_state
     }
@@ -436,13 +453,23 @@ impl TaskState {
     }
 
     pub fn agents_running(&self) -> bool {
-        !self.active_agents.is_empty() || !self.bg_agent_ids.is_empty()
+        // A snapshot can include observers with neither a start nor a terminal
+        // frame. Only a paired lifecycle can suspend the between-turn ceiling.
+        // Wait::All still considers snapshots, subject to that ceiling.
+        !self.active_agents.is_empty()
+    }
+
+    pub fn foreground_interrupted(&self, ledger: &PromptLedger) -> bool {
+        self.preserve_agents_on_interrupt && ledger.interrupted_result
     }
 
     /// The CLI can stop agents at interrupt without sending their terminal
     /// notifications. Do not carry those waits into the next user turn.
     /// The public snapshot still reflects exactly what the CLI last reported.
     pub fn finish_interrupted_agents(&mut self) {
+        if self.preserve_agents_on_interrupt {
+            return;
+        }
         for id in self.active_agents.drain() {
             self.active_all.remove(&id);
         }
@@ -595,7 +622,8 @@ mod tests {
         );
         assert!(!state.background_busy(Wait::All));
 
-        // Restored sessions can report an agent without its task_started frame.
+        // Restored tasks are visible to Wait::All, but a snapshot alone
+        // cannot establish a lifecycle or pause the wait ceiling.
         for (tasks, busy) in [
             (json!([{"task_id":"agent","task_type":"local_agent"}]), true),
             (json!([]), false),
@@ -607,7 +635,9 @@ mod tests {
                 .unwrap(),
                 &mut ledger,
             );
-            assert_eq!(state.background_busy(Wait::Agents), busy);
+            assert_eq!(state.background_busy(Wait::All), busy);
+            assert!(!state.background_busy(Wait::Agents));
+            assert!(!state.agents_running());
         }
     }
 

@@ -718,6 +718,272 @@ fn fork_session_handles_compact_boundary_and_default_title() {
     assert_eq!(info.first_prompt.as_deref(), Some("Post compact question"));
 }
 
+#[tokio::test]
+async fn compact_fork_remaps_kept_rows_and_replacements_on_disk_and_in_store() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let local = SessionStore::new(tmp.path());
+    let project = local.projects_dir().join("compact");
+    let backend = Arc::new(InMemorySessionStore::new());
+    let remote = ExternalSessionManager::new(backend.clone());
+    let key = SessionKey::new(tmp.path(), SID_A).unwrap();
+    let rows = [
+        user_entry(MSG_1, None, SID_A, "old prompt"),
+        assistant_entry(MSG_2, Some(MSG_1), SID_A, "kept"),
+        json!({
+            "type":"system","subtype":"compact_boundary","uuid":MSG_3,"parentUuid":null,
+            "logicalParentUuid":MSG_2,"sessionId":SID_A,
+            "compactMetadata":{
+                "trigger":"manual",
+                "preservedMessages":{"anchorUuid":MSG_4,"uuids":[MSG_2],"allUuids":[MSG_2]},
+                "preservedSegment":{"anchorUuid":MSG_4,"headUuid":MSG_2,"tailUuid":MSG_2}
+            }
+        }),
+        json!({
+            "type":"user","uuid":MSG_4,"parentUuid":MSG_3,"sessionId":SID_A,
+            "isCompactSummary":true,"message":{"role":"user","content":"summary"}
+        }),
+        user_entry(MSG_5, Some(MSG_4), SID_A, "after"),
+        json!({"type":"content-replacement","sessionId":SID_A,"replacements":[{"toolUseId":"t","value":"short"}]}),
+        json!({"type":"content-replacement","sessionId":SID_B,"replacements":[{"toolUseId":"wrong"}]}),
+    ];
+    let path = write_jsonl(&project, SID_A, &rows);
+    let original = fs::read(&path).unwrap();
+    backend.append(&key, &rows).await.unwrap();
+    let disk_id = local
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .unwrap()
+        .session_id;
+    let store_id = remote
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .await
+        .unwrap()
+        .session_id;
+    assert_eq!(fs::read(path).unwrap(), original);
+    let disk = fs::read_to_string(project.join(format!("{disk_id}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let stored = backend
+        .load(&SessionKey::new(tmp.path(), &store_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    for (id, fork) in [(&disk_id, disk), (&store_id, stored)] {
+        assert_eq!(fork.len(), 7);
+        assert!(fork.iter().all(|row| row["sessionId"] == *id));
+        for (row, original) in fork[..5].iter().zip(&rows) {
+            assert_ne!(row["uuid"], original["uuid"]);
+            assert_eq!(row["forkedFrom"]["messageUuid"], original["uuid"]);
+        }
+        let kept = &fork[1]["uuid"];
+        let summary = &fork[3]["uuid"];
+        assert_eq!(fork[1]["parentUuid"], fork[0]["uuid"]);
+        assert!(fork[2]["parentUuid"].is_null());
+        assert_eq!(fork[2]["logicalParentUuid"], *kept);
+        assert_eq!(fork[3]["parentUuid"], fork[2]["uuid"]);
+        assert_eq!(fork[4]["parentUuid"], *summary);
+        assert_eq!(
+            fork[2]["compactMetadata"],
+            json!({
+                "trigger":"manual",
+                "preservedMessages":{"anchorUuid":summary,"uuids":[kept],"allUuids":[kept]},
+                "preservedSegment":{"anchorUuid":summary,"headUuid":kept,"tailUuid":kept}
+            })
+        );
+        assert_eq!(fork[5]["type"], "content-replacement");
+        assert_eq!(fork[5]["replacements"], rows[5]["replacements"]);
+        for synthetic in &fork[5..] {
+            assert!(parse_strict_uuid(synthetic["uuid"].as_str().unwrap()).is_ok());
+            assert!(
+                transcript::parse_iso8601_millis(synthetic["timestamp"].as_str().unwrap())
+                    .is_some()
+            );
+        }
+    }
+    for history in [
+        local
+            .get_session_messages(&disk_id, SessionQuery::default())
+            .unwrap(),
+        remote
+            .get_session_messages(&store_id, SessionQuery::default())
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(
+            history
+                .iter()
+                .filter_map(SessionMessage::text)
+                .collect::<Vec<_>>(),
+            ["summary", "kept", "after"]
+        );
+    }
+}
+
+#[test]
+fn compact_cutoffs_before_at_and_after_summary_respect_replay_order() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("compact");
+    let queued_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    let rows = [
+        user_entry(MSG_1, None, SID_A, "one"),
+        assistant_entry(MSG_2, Some(MSG_1), SID_A, "two"),
+        json!({
+            "type":"system","subtype":"compact_boundary","uuid":MSG_3,"parentUuid":null,
+            "logicalParentUuid":MSG_2,"sessionId":SID_A,
+            "compactMetadata":{"preservedSegment":{"anchorUuid":MSG_5,"headUuid":MSG_1,"tailUuid":MSG_2}}
+        }),
+        json!({"type":"attachment","uuid":MSG_4,"parentUuid":MSG_3,
+            "attachment":{"type":"queued_command","source_uuid":queued_id}}),
+        json!({"type":"user","uuid":MSG_5,"parentUuid":MSG_3,"sessionId":SID_A,
+            "isCompactSummary":true,"message":{"role":"user","content":"summary"}}),
+        user_entry(MSG_6, Some(MSG_5), SID_A, "after"),
+    ];
+    write_jsonl(&project, SID_A, &rows);
+    for (cutoff, expected) in [
+        (MSG_3, vec!["one", "two"]),
+        (MSG_4, vec!["one", "two"]),
+        (queued_id, vec!["one", "two"]),
+        (MSG_5, vec!["summary"]),
+        (MSG_6, vec!["summary", "one", "two", "after"]),
+    ] {
+        let fork = store
+            .fork_session(
+                SID_A,
+                ForkSessionOptions::default().up_to_message_id(cutoff),
+            )
+            .unwrap();
+        let messages = store
+            .get_session_messages(&fork.session_id, SessionQuery::default())
+            .unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter_map(SessionMessage::text)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+        if cutoff == MSG_5 {
+            assert!(jsonl.contains("compact_boundary"));
+            assert!(!jsonl.contains("preservedSegment"));
+        } else if cutoff != MSG_6 {
+            assert!(!jsonl.contains("compact_boundary"));
+        }
+    }
+}
+
+#[test]
+fn compact_replay_after_another_compaction_or_rewind_keeps_each_row_once() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("compact");
+    let boundary = |uuid, anchor, kept, elapsed| {
+        json!({
+            "type":"system","subtype":"compact_boundary","uuid":uuid,"parentUuid":null,
+            "compactMetadata":{"durationMs":elapsed,
+                "preservedMessages":{"anchorUuid":anchor,"uuids":[kept,kept]}}
+        })
+    };
+    let rows = [
+        user_entry(MSG_1, None, SID_A, "one"),
+        boundary(MSG_2, MSG_3, MSG_1, 1),
+        user_entry(MSG_3, Some(MSG_2), SID_A, "first summary"),
+        user_entry(MSG_4, Some(MSG_3), SID_A, "two"),
+        boundary(MSG_5, MSG_6, MSG_4, 2),
+        user_entry(MSG_6, Some(MSG_5), SID_A, "second summary"),
+        user_entry("direct", Some(MSG_4), SID_A, "follows kept tail"),
+        boundary(SID_B, SID_B, MSG_1, 0),
+    ];
+    for (size, cutoff, expected) in [
+        (7, None, vec!["second summary", "two", "follows kept tail"]),
+        (8, Some(SID_B), vec!["one"]),
+    ] {
+        write_jsonl(&project, SID_A, &rows[..size]);
+        let mut options = ForkSessionOptions::default();
+        if let Some(id) = cutoff {
+            options = options.up_to_message_id(id);
+        }
+        let fork = store.fork_session(SID_A, options).unwrap();
+        for id in [SID_A, &fork.session_id] {
+            let messages = store
+                .get_session_messages(id, SessionQuery::default())
+                .unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter_map(SessionMessage::text)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+        let boundaries = jsonl
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["subtype"] == "compact_boundary")
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries.len(), if size == 7 { 2 } else { 1 });
+        for boundary in boundaries {
+            assert_eq!(
+                boundary["compactMetadata"]["preservedMessages"]["uuids"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_command_cutoff_keeps_restored_state_without_the_next_turn() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("compact");
+    write_jsonl(
+        &project,
+        SID_A,
+        &[
+            user_entry(MSG_1, None, SID_A, "<command-name>/compact</command-name>"),
+            user_entry(
+                MSG_2,
+                Some(MSG_1),
+                SID_A,
+                "<local-command-stdout>Compacted</local-command-stdout>",
+            ),
+            json!({"type":"attachment","uuid":MSG_3,"parentUuid":MSG_2,
+            "attachment":{"type":"invoked_skills"}}),
+            json!({"type":"attachment","uuid":MSG_4,"parentUuid":MSG_3,
+            "attachment":{"type":"goal_status"}}),
+            user_entry(MSG_5, Some(MSG_4), SID_A, "next turn"),
+        ],
+    );
+    let fork = store
+        .fork_session(SID_A, ForkSessionOptions::default().up_to_message_id(MSG_2))
+        .unwrap();
+    let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+    let rows = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    // The source title may derive from a later prompt. Check the copied
+    // transcript independently of that title.
+    assert_eq!(
+        rows.iter()
+            .filter_map(|row| row["forkedFrom"]["messageUuid"].as_str())
+            .collect::<Vec<_>>(),
+        [MSG_1, MSG_2, MSG_3, MSG_4]
+    );
+    assert_eq!(rows[2]["attachment"]["type"], "invoked_skills");
+    assert_eq!(rows[3]["attachment"]["type"], "goal_status");
+    assert_eq!(rows[3]["parentUuid"], rows[2]["uuid"]);
+    assert_eq!(rows[4]["customTitle"], "next turn (fork)");
+}
+
 #[test]
 fn long_path_prefix_fallback_disambiguates_by_cwd() {
     let tmp = TempDir::new().unwrap();
@@ -881,9 +1147,62 @@ fn parallel_tool_messages_survive_history_and_fork() {
         .get_session_messages(&fork.session_id, SessionQuery::default())
         .unwrap();
     assert_eq!(copied.len(), messages.len());
+    assert_eq!(copied[2].parent_uuid, Some(copied[0].uuid.clone()));
+    assert_eq!(copied[3].parent_uuid, Some(copied[1].uuid.clone()));
+    assert_eq!(copied[4].parent_uuid, Some(copied[2].uuid.clone()));
     for (msg, original) in copied.iter().zip(messages) {
         assert_eq!(msg.message, original.message);
     }
+}
+
+#[test]
+fn history_and_fork_prefer_the_result_on_the_active_branch() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("parallel");
+    let result = |uuid, parent, content| {
+        json!({
+            "type":"user","uuid":uuid,"parentUuid":parent,"sessionId":SID_A,
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":content}]}
+        })
+    };
+    write_jsonl(
+        &project,
+        SID_A,
+        &[
+            user_entry(MSG_1, None, SID_A, "run"),
+            json!({"type":"assistant","uuid":MSG_2,"parentUuid":MSG_1,
+            "message":{"role":"assistant","id":"call","content":[
+                {"type":"tool_use","id":"t"},{"type":"tool_use","id":"second"}
+            ]}}),
+            result(MSG_3, MSG_1, "abandoned"),
+            result(MSG_4, MSG_2, "active"),
+            json!({"type":"user","uuid":MSG_5,"parentUuid":MSG_1,"sessionId":SID_A,
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t","content":"another duplicate"},
+                {"type":"tool_result","tool_use_id":"second","content":"missing"}
+            ]}}),
+            assistant_entry(MSG_6, Some(MSG_4), SID_A, "done"),
+        ],
+    );
+    let fork = store
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .unwrap();
+    for id in [SID_A, &fork.session_id] {
+        let messages = store
+            .get_session_messages(id, SessionQuery::default())
+            .unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2].message["content"][0]["content"], "active");
+        assert_eq!(
+            messages[3].message["content"],
+            json!([
+                {"type":"tool_result","tool_use_id":"second","content":"missing"}
+            ])
+        );
+    }
+    let jsonl = fs::read_to_string(project.join(format!("{}.jsonl", fork.session_id))).unwrap();
+    assert_eq!(jsonl.matches("tool_result").count(), 2);
 }
 
 #[test]

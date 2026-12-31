@@ -59,6 +59,17 @@ impl PermissionMode {
     }
 }
 
+/// Who can answer requests left undecided by CLI rules, hooks and auto mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPrompts {
+    /// Use the configured approval callback or permission prompt tool.
+    #[default]
+    Host,
+    /// Deny anything requiring a prompt without calling the host.
+    None,
+}
+
 /// Reasoning effort level for the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +152,7 @@ pub(crate) struct Hook {
 #[derive(Clone, Default)]
 pub(crate) struct Handlers {
     pub timeout: Option<Duration>,
+    pub permission_prompts: Option<PermissionPrompts>,
     pub permission: Option<Callback<ToolPermissionRequest, PermissionDecision>>,
     pub elicitation: Option<Callback<ElicitationRequest, ElicitationResult>>,
     pub dialog: Option<Callback<UserDialogRequest, UserDialogResult>>,
@@ -152,7 +164,7 @@ pub(crate) struct Handlers {
 
 impl Handlers {
     pub(crate) fn needs_bidirectional_input(&self) -> bool {
-        self.permission.is_some()
+        (self.permission.is_some() && self.permission_prompts != Some(PermissionPrompts::None))
             || self.elicitation.is_some()
             || self.dialog.is_some()
             || !self.hooks.is_empty()
@@ -510,6 +522,12 @@ impl ClaudeOptions {
         } else if let Some(tool) = &self.permission_prompt_tool_name {
             args.push(format!("--permission-prompt-tool={tool}"));
         }
+        if let Some(prompts) = self.handlers.permission_prompts {
+            args.push(match prompts {
+                PermissionPrompts::Host => "--permission-prompts=host".into(),
+                PermissionPrompts::None => "--permission-prompts=none".into(),
+            });
+        }
         for (flag, enabled) in [
             ("--include-partial-messages", self.partial_messages),
             ("--include-hook-events", self.hook_events),
@@ -638,6 +656,13 @@ impl ClaudeOptionsBuilder {
 
     pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
         self.0.permission_mode = Some(mode);
+        self
+    }
+
+    /// Choose who answers permission prompts. `None` leaves CLI policy and auto
+    /// mode in effect, denying unresolved requests even if `can_use_tool` is set.
+    pub fn permission_prompts(mut self, prompts: PermissionPrompts) -> Self {
+        self.0.handlers.permission_prompts = Some(prompts);
         self
     }
 

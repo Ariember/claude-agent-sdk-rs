@@ -55,6 +55,8 @@ pub(crate) struct Extensions {
     pub agent: Option<String>,
     pub agents: BTreeMap<String, AgentDefinition>,
     forward_subagent_text: bool,
+    pub per_task_stop_affordance: bool,
+    tool_aliases: BTreeMap<String, String>,
     skills: Option<Skills>,
     plugins: Vec<PathBuf>,
     add_dirs: Vec<PathBuf>,
@@ -110,6 +112,11 @@ impl Extensions {
         for (name, definition) in &self.agents {
             validate_agent_name(name)?;
             definition.validate()?;
+        }
+        for name in self.tool_aliases.keys().chain(self.tool_aliases.values()) {
+            if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(Error::InvalidOption("invalid tool alias name or target"));
+            }
         }
         if let Some(Skills::Named(names)) = &self.skills {
             for name in names {
@@ -190,12 +197,19 @@ impl Extensions {
         if !self.agents.is_empty() {
             fields.insert("agents".into(), serde_json::to_value(&self.agents)?);
         }
+        if !self.tool_aliases.is_empty() {
+            fields.insert("toolAliases".into(), json!(self.tool_aliases));
+        }
         if let Some(Skills::Named(names)) = &self.skills {
             fields.insert("skills".into(), json!(names));
         }
         for (key, value) in [
             ("excludeDynamicSections", self.exclude_dynamic_sections),
             ("systemPromptSnapshot", self.system_prompt_snapshot),
+            (
+                "perTaskStopAffordance",
+                self.per_task_stop_affordance.then_some(true),
+            ),
             (
                 "forwardSubagentText",
                 self.forward_subagent_text.then_some(true),
@@ -372,6 +386,27 @@ impl ClaudeOptionsBuilder {
     /// Include subagent text and thinking with a parent_tool_use_id.
     pub fn forward_subagent_text(mut self, enabled: bool) -> Self {
         self.0.extensions.forward_subagent_text = enabled;
+        self
+    }
+
+    /// Declare that this interactive host lets users stop individual tasks
+    /// through `ClaudeClient::stop_task`. An interrupt can then spare background
+    /// agents and workflows while input is open. Defaults to false.
+    pub fn per_task_stop_affordance(mut self, enabled: bool) -> Self {
+        self.0.extensions.per_task_stop_affordance = enabled;
+        self
+    }
+
+    /// Replace the CLI's single-hop name redirects for model-emitted tool calls.
+    /// Aliases do not grant permission or block direct calls by the CLI itself.
+    pub fn tool_aliases(
+        mut self,
+        aliases: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.0.extensions.tool_aliases = aliases
+            .into_iter()
+            .map(|(name, target)| (name.into(), target.into()))
+            .collect();
         self
     }
 

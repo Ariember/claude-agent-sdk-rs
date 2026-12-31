@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Map, Value, json};
@@ -21,6 +21,7 @@ const MAX_FIRST_PROMPT_CHARS: usize = 200;
 pub(super) enum ChainMode {
     Main,
     Subagent,
+    Fork,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,19 +55,7 @@ fn read_entries(
         }
         offset += n as u64;
         line_no += 1;
-        let row = line.trim_start_matches('\u{feff}').trim();
-        if !row.is_empty() {
-            let entry = serde_json::from_str(row).map_err(|error| {
-                if skipped {
-                    Error::Protocol("invalid JSON in session transcript tail")
-                } else {
-                    Error::Json {
-                        line: line_no,
-                        column: error.column(),
-                        category: error.classify(),
-                    }
-                }
-            })?;
+        if let Some((entry, _)) = parse_entry(&line, line_no, skipped)? {
             visit(entry)?;
         }
         if let Some(size) = metadata_size
@@ -82,6 +71,29 @@ fn read_entries(
     Ok(())
 }
 
+pub(super) fn parse_entry(
+    line: &str,
+    line_no: usize,
+    skipped: bool,
+) -> Result<Option<(Value, usize)>> {
+    let row = line.trim_start_matches('\u{feff}').trim();
+    if row.is_empty() {
+        return Ok(None);
+    }
+    let entry = serde_json::from_str(row).map_err(|error| {
+        if skipped {
+            Error::Protocol("invalid JSON in session transcript tail")
+        } else {
+            Error::Json {
+                line: line_no,
+                column: error.column(),
+                category: error.classify(),
+            }
+        }
+    })?;
+    Ok(Some((entry, row.len())))
+}
+
 #[derive(Default)]
 struct InfoBuilder {
     seen_any: bool,
@@ -91,7 +103,8 @@ struct InfoBuilder {
     first_prompt: Option<String>,
     command: Option<String>,
     custom_title: Option<String>,
-    auto_title: Option<String>,
+    ai_title: Option<String>,
+    summary_hint: Option<String>,
     last_prompt: Option<String>,
     tag: Option<String>,
     created_at: Option<u64>,
@@ -107,7 +120,7 @@ impl InfoBuilder {
         let opt_str = |key: &str| -> Result<Option<String>> {
             match map.get(key) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(Value::String(s)) => Ok((!s.trim().is_empty()).then(|| s.clone())),
                 _ => Err(Error::Protocol("invalid session summary data")),
             }
         };
@@ -138,7 +151,9 @@ impl InfoBuilder {
             first_prompt: opt_str("first_prompt")?,
             command: opt_str("command_fallback")?,
             custom_title: opt_str("custom_title")?,
-            auto_title: opt_str("auto_title")?,
+            // Older Rust sidecars combined AI titles and summary hints.
+            ai_title: opt_str("ai_title")?.or(opt_str("auto_title")?),
+            summary_hint: opt_str("summary_hint")?,
             last_prompt: opt_str("last_prompt")?,
             tag: opt_str("tag")?,
             created_at: opt_u64("created_at")?,
@@ -160,6 +175,7 @@ impl InfoBuilder {
         }
         if let Some(v) = self.first_prompt {
             map.insert("first_prompt".into(), Value::String(v));
+            map.insert("first_prompt_locked".into(), Value::Bool(true));
         }
         if let Some(v) = self.command {
             map.insert("command_fallback".into(), Value::String(v));
@@ -167,8 +183,11 @@ impl InfoBuilder {
         if let Some(v) = self.custom_title {
             map.insert("custom_title".into(), Value::String(v));
         }
-        if let Some(v) = self.auto_title {
-            map.insert("auto_title".into(), Value::String(v));
+        if let Some(v) = self.ai_title {
+            map.insert("ai_title".into(), Value::String(v));
+        }
+        if let Some(v) = self.summary_hint {
+            map.insert("summary_hint".into(), Value::String(v));
         }
         if let Some(v) = self.last_prompt {
             map.insert("last_prompt".into(), Value::String(v));
@@ -213,8 +232,8 @@ impl InfoBuilder {
             self.git_branch = Some(branch);
         }
         match row["type"].as_str() {
-            Some("summary") => self.auto_title = field(row, "summary"),
-            Some("ai-title") => self.auto_title = field(row, "aiTitle"),
+            Some("summary") => self.summary_hint = field(row, "summary"),
+            Some("ai-title") => self.ai_title = field(row, "aiTitle"),
             Some("custom-title") => self.custom_title = field(row, "customTitle"),
             Some("last-prompt") => self.last_prompt = field(row, "lastPrompt"),
             Some("tag") => self.tag = field(row, "tag"),
@@ -263,8 +282,9 @@ impl InfoBuilder {
         let Some(summary) = self
             .custom_title
             .clone()
-            .or(self.auto_title)
+            .or(self.ai_title)
             .or(self.last_prompt)
+            .or(self.summary_hint)
             .or_else(|| first_prompt.clone())
         else {
             return Ok(ExtractedMetadata { info: None, cwd });
@@ -304,10 +324,10 @@ impl Write for ByteCounter {
     }
 }
 
-pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Option<SessionInfo>> {
+pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<ExtractedMetadata> {
     let mut builder = InfoBuilder::default();
     read_entries(path, Some(meta.len()), |row| builder.observe(&row))?;
-    let extracted = builder.finish(id, meta.len(), |_| {
+    builder.finish(id, meta.len(), |_| {
         let last_modified = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
@@ -316,8 +336,7 @@ pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Option<
         last_modified
             .try_into()
             .map_err(|_| Error::Protocol("session timestamp outside supported range"))
-    })?;
-    Ok(extracted.info)
+    })
 }
 
 pub(super) fn metadata_from_entries(
@@ -528,13 +547,13 @@ pub(super) fn message(
     })
 }
 
-/// Follow parentUuid, never logicalParentUuid. Compact boundaries deliberately
-/// sever the conversation and the summary carries the earlier context.
+/// Compact boundaries sever parentUuid. Only explicitly preserved messages
+/// rejoin the active conversation after the summary.
 pub(super) fn chain(path: &Path, cutoff: Option<Uuid>, mode: ChainMode) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     let mut positions = HashMap::new();
     read_entries(path, None, |row| {
-        collect_chain_entry(row, &mut entries, &mut positions)
+        collect_chain_entry(row, &mut entries, &mut positions, mode)
     })?;
     build_chain(entries, positions, cutoff, mode)
 }
@@ -547,7 +566,7 @@ pub(super) fn chain_from_entries(
     let mut entries = Vec::new();
     let mut positions = HashMap::new();
     for row in rows {
-        collect_chain_entry(row, &mut entries, &mut positions)?;
+        collect_chain_entry(row, &mut entries, &mut positions, mode)?;
     }
     build_chain(entries, positions, cutoff, mode)
 }
@@ -556,6 +575,7 @@ fn collect_chain_entry(
     row: Value,
     entries: &mut Vec<Value>,
     positions: &mut HashMap<String, usize>,
+    mode: ChainMode,
 ) -> Result<()> {
     if !row.is_object() {
         return Err(Error::Protocol("invalid stored transcript entry"));
@@ -568,60 +588,320 @@ fn collect_chain_entry(
     {
         positions.insert(id.to_ascii_lowercase(), entries.len());
         entries.push(row);
+    } else if mode == ChainMode::Fork
+        && row["type"] == "content-replacement"
+        && in_main_session(&row)
+    {
+        entries.push(row);
     }
     Ok(())
 }
 
-fn build_chain(
-    entries: Vec<Value>,
-    positions: HashMap<String, usize>,
-    cutoff: Option<Uuid>,
-    mode: ChainMode,
-) -> Result<Vec<Value>> {
-    let leaf = if let Some(id) = cutoff {
-        let &idx = positions.get(&id.to_string()).ok_or_else(|| {
+fn compact_boundary(row: &Value) -> bool {
+    row["type"] == "system" && row["subtype"] == "compact_boundary"
+}
+
+fn anchor(row: &Value) -> Option<&str> {
+    let metadata = &row["compactMetadata"];
+    metadata["preservedMessages"]["anchorUuid"]
+        .as_str()
+        .or_else(|| metadata["preservedSegment"]["anchorUuid"].as_str())
+}
+
+fn rewind_boundary(row: &Value) -> bool {
+    row["compactMetadata"]["durationMs"] == 0 && anchor(row).is_some_and(|id| row["uuid"] == id)
+}
+
+fn lookup(positions: &HashMap<String, usize>, id: &Value) -> Option<usize> {
+    positions.get(&id.as_str()?.to_ascii_lowercase()).copied()
+}
+
+fn is_compact_output(entries: &[Value], index: usize) -> bool {
+    index > 0 && {
+        let previous = &entries[index - 1];
+        message_text(previous.get("message").unwrap_or(previous))
+            .is_some_and(|text| text.contains("<command-name>/compact</command-name>"))
+    }
+}
+
+// A manual /compact can finish by restoring the active skills and goal.
+// Stop at the first unrelated row so the following turn stays out of the fork.
+fn include_compact_attachments(entries: &mut [Value], leaf: usize, selected: &mut HashSet<usize>) {
+    let mut parent = leaf;
+    for i in leaf + 1..entries.len() {
+        let row = &entries[i];
+        if !in_main_session(row)
+            || row["parentUuid"] != entries[i - 1]["uuid"]
+            || (row["type"] != "attachment" && row["pluginRow"]["name"] != "state:kept")
+        {
+            break;
+        }
+        if matches!(
+            row["attachment"]["type"].as_str(),
+            Some("invoked_skills" | "command_permissions" | "goal_status")
+        ) {
+            entries[i]["parentUuid"] = entries[parent]["uuid"].clone();
+            selected.insert(i);
+            parent = i;
+        }
+    }
+}
+
+fn fork_cutoff(
+    entries: &[Value],
+    positions: &HashMap<String, usize>,
+    id: Uuid,
+) -> Result<Option<usize>> {
+    let id = id.to_string();
+    let idx = positions
+        .get(&id)
+        .copied()
+        .or_else(|| {
+            entries.iter().position(|row| {
+                row["type"] == "attachment"
+                    && row["attachment"]["type"] == "queued_command"
+                    && row["attachment"]["source_uuid"]
+                        .as_str()
+                        .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&id))
+            })
+        })
+        .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "target message not found in session",
             )
         })?;
-        if !conversation(&entries[idx], mode) {
-            return Err(Error::InvalidOption(
-                "fork cutoff must reference a conversation message",
-            ));
+    if in_main_session(&entries[idx]) {
+        if conversation(&entries[idx], ChainMode::Fork) || is_compact_output(entries, idx) {
+            return Ok(Some(idx));
         }
-        idx
-    } else {
-        let Some(idx) = entries.iter().rposition(|row| conversation(row, mode)) else {
-            return Ok(Vec::new());
-        };
-        idx
-    };
+        // A boundary and its summary form an indivisible unit. A queued
+        // command or other intervening row cannot leave a partial compaction.
+        for (i, row) in entries[..=idx].iter().enumerate().rev() {
+            if !in_main_session(row) {
+                continue;
+            }
+            if compact_boundary(row) {
+                if rewind_boundary(row) {
+                    return Ok(Some(i));
+                }
+                return Ok(lookup(positions, &row["logicalParentUuid"])
+                    .filter(|&p| p < i && in_main_session(&entries[p]))
+                    .or_else(|| {
+                        entries[..i]
+                            .iter()
+                            .rposition(|e| conversation(e, ChainMode::Fork))
+                    }));
+            }
+            if matches!(row["type"].as_str(), Some("user" | "assistant")) {
+                break;
+            }
+        }
+    }
+    Err(Error::InvalidOption(
+        "fork cutoff must reference a conversation message or compaction",
+    ))
+}
 
+// Current transcripts list kept UUIDs in replay order. Older transcripts
+// record just the two ends of a contiguous parent chain.
+fn kept_messages(
+    entries: &[Value],
+    positions: &HashMap<String, usize>,
+    boundary: usize,
+    mode: ChainMode,
+) -> Result<Vec<usize>> {
+    let metadata = &entries[boundary]["compactMetadata"];
+    let resolve = |id: &Value| {
+        lookup(positions, id)
+            .filter(|&i| {
+                i < boundary && (mode == ChainMode::Subagent || in_main_session(&entries[i]))
+            })
+            .ok_or(Error::Protocol("invalid compact message reference"))
+    };
+    if let Some(ids) = metadata["preservedMessages"]["uuids"].as_array() {
+        return ids.iter().map(resolve).collect();
+    }
+    let segment = &metadata["preservedSegment"];
+    let head = resolve(&segment["headUuid"])?;
+    let mut current = resolve(&segment["tailUuid"])?;
+    let mut kept = vec![current];
+    while current != head {
+        if kept.len() >= boundary {
+            return Err(Error::Protocol("cyclic compact segment"));
+        }
+        current = resolve(&entries[current]["parentUuid"])?;
+        kept.push(current);
+    }
+    kept.reverse();
+    Ok(kept)
+}
+
+fn active_path(
+    entries: &[Value],
+    positions: &HashMap<String, usize>,
+    leaf: usize,
+    mode: ChainMode,
+) -> Result<HashSet<usize>> {
+    let latest = entries[..=leaf].iter().rposition(|row| {
+        compact_boundary(row) && (mode == ChainMode::Subagent || in_main_session(row))
+    });
     let mut selected = HashSet::new();
     let mut cursor = Some(leaf);
     while let Some(index) = cursor {
         if !selected.insert(index) {
             return Err(Error::Protocol("cyclic session parent chain"));
         }
-        cursor = entries[index]["parentUuid"]
-            .as_str()
-            .and_then(|id| positions.get(&id.to_ascii_lowercase()).copied());
+        cursor = lookup(positions, &entries[index]["parentUuid"]);
+        // A continuation may point directly to the kept tail. Rejoin
+        // the summary here, then replay its kept rows exactly once.
+        if let (Some(boundary), Some(parent)) = (latest, cursor)
+            && parent < boundary
+            && boundary < index
+            && let Some(anchor) = anchor(&entries[boundary])
+            && let Some(&target) = positions.get(&anchor.to_ascii_lowercase())
+            && target < index
+            && kept_messages(entries, positions, boundary, mode)?.contains(&parent)
+        {
+            cursor = Some(target);
+        }
+    }
+    Ok(selected)
+}
+
+fn relink_fork(
+    entries: &mut [Value],
+    positions: &HashMap<String, usize>,
+    order: &[usize],
+) -> Result<()> {
+    // Contract UI-only and hidden links without turning siblings into
+    // each other's parents. Preserve disconnected roots across compaction.
+    for &index in order {
+        let mut parent = lookup(positions, &entries[index]["parentUuid"]);
+        let mut remaining = entries.len();
+        while let Some(p) = parent {
+            if in_main_session(&entries[p]) && entries[p]["type"] != "progress" {
+                break;
+            }
+            if remaining == 0 {
+                return Err(Error::Protocol("cyclic session parent chain"));
+            }
+            remaining -= 1;
+            parent = lookup(positions, &entries[p]["parentUuid"]);
+        }
+        entries[index]["parentUuid"] = parent.map_or(Value::Null, |i| entries[i]["uuid"].clone());
+    }
+    Ok(())
+}
+
+fn build_chain(
+    mut entries: Vec<Value>,
+    positions: HashMap<String, usize>,
+    cutoff: Option<Uuid>,
+    mode: ChainMode,
+) -> Result<Vec<Value>> {
+    let leaf = if let Some(id) = cutoff {
+        let Some(idx) = fork_cutoff(&entries, &positions, id)? else {
+            // Cutting before an initial compaction yields an empty fork.
+            return Ok(Vec::new());
+        };
+        idx
+    } else {
+        let Some(idx) = entries.iter().rposition(|row| {
+            conversation(row, mode)
+                || (compact_boundary(row)
+                    && rewind_boundary(row)
+                    && (mode == ChainMode::Subagent || in_main_session(row)))
+        }) else {
+            if mode == ChainMode::Fork {
+                return Err(Error::InvalidOption("no resumable messages to fork"));
+            }
+            return Ok(Vec::new());
+        };
+        idx
+    };
+
+    let mut selected = active_path(&entries, &positions, leaf, mode)?;
+    if mode == ChainMode::Fork && is_compact_output(&entries, leaf) {
+        include_compact_attachments(&mut entries, leaf, &mut selected);
+    }
+    let mut replay = None;
+    for i in (0..=leaf).rev() {
+        if !selected.contains(&i) || !compact_boundary(&entries[i]) {
+            continue;
+        }
+        let Some(anchor_id) = anchor(&entries[i]) else {
+            continue;
+        };
+        let anchor = positions
+            .get(&anchor_id.to_ascii_lowercase())
+            .copied()
+            .filter(|idx| selected.contains(idx))
+            .ok_or(Error::Protocol("missing compact anchor"))?;
+        if cutoff.is_some_and(|id| id.to_string() == anchor_id.to_ascii_lowercase())
+            && !rewind_boundary(&entries[i])
+        {
+            if let Some(meta) = entries[i]["compactMetadata"].as_object_mut() {
+                meta.remove("preservedMessages");
+                meta.remove("preservedSegment");
+                meta.remove("postTokens");
+            }
+            continue;
+        }
+        let kept = kept_messages(&entries, &positions, i, mode)?;
+        if mode == ChainMode::Fork {
+            // Kept rows remain in their original file positions. The CLI
+            // reconstructs replay order on resume from the remapped metadata.
+            let extra = entries[i]["compactMetadata"]["preservedMessages"]["allUuids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| lookup(&positions, id));
+            for index in kept.into_iter().chain(extra) {
+                let mut cursor = Some(index);
+                while let Some(parent) = cursor {
+                    if parent >= i || !in_main_session(&entries[parent]) || !selected.insert(parent)
+                    {
+                        break;
+                    }
+                    cursor = lookup(&positions, &entries[parent]["parentUuid"]);
+                }
+            }
+        } else {
+            replay = Some((anchor, kept));
+            break;
+        }
     }
     let length = if cutoff.is_some() {
         leaf + 1
     } else {
         entries.len()
     };
-    add_parallel_tools(&entries[..length], &mut selected, mode);
+    if let Some((_, kept)) = &replay {
+        selected.extend(kept);
+    }
+    add_parallel_tools(&mut entries[..length], &mut selected, mode);
+    if let Some((_, kept)) = &mut replay {
+        // A row can occur in both the active path and a replay list, or
+        // repeatedly in a list. Emit it only at the first replay position.
+        kept.retain(|index| selected.remove(index));
+    }
+    let mut order: Vec<_> = (0..entries.len())
+        .filter(|&i| selected.contains(&i) || entries[i]["type"] == "content-replacement")
+        .collect();
+    if let Some((anchor, kept)) = replay {
+        let at = order.partition_point(|&i| i <= anchor);
+        order.splice(at..at, kept);
+    }
+    if mode == ChainMode::Fork {
+        relink_fork(&mut entries, &positions, &order)?;
+    }
     let mut chain = Vec::new();
-    for (index, row) in entries.into_iter().enumerate() {
+    for index in order {
+        let row = entries[index].take();
         // Keep traversing hidden parents for continuity, but never copy team
         // or subagent data into a fork that will resume as a main session.
-        if !selected.contains(&index)
-            || row["type"] == "progress"
-            || (mode == ChainMode::Main && !in_main_session(&row))
-        {
+        if row["type"] == "progress" || (mode != ChainMode::Subagent && !in_main_session(&row)) {
             continue;
         }
         if matches!(row["type"].as_str(), Some("user" | "assistant")) && !row["message"].is_object()
@@ -635,7 +915,7 @@ fn build_chain(
 
 // The CLI can store multiple assistant entries with the same API message ID,
 // followed by sibling tool results. Only recover results from the selected calls.
-fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: ChainMode) {
+fn add_parallel_tools(entries: &mut [Value], selected: &mut HashSet<usize>, mode: ChainMode) {
     let assistant_ids: HashSet<_> = selected
         .iter()
         .filter_map(|&i| {
@@ -665,28 +945,94 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: Ch
                 && let Some(id) = block["id"].as_str()
             {
                 selected.insert(i);
-                tools.insert(id);
+                tools.insert(id.to_owned());
             }
         }
     }
-    if tools.is_empty() {
-        return;
-    }
-    for (i, row) in entries.iter().enumerate() {
-        if conversation(row, mode)
+    // A result on the parent chain wins even if a stale result for the
+    // same call was written first on a different branch.
+    for &index in selected.iter() {
+        if let Some(row) = entries.get(index)
             && row["type"] == "user"
-            && row["message"]["content"].as_array().is_some_and(|blocks| {
-                blocks.iter().any(|b| {
-                    b["type"] == "tool_result"
-                        && b["tool_use_id"]
-                            .as_str()
-                            .is_some_and(|id| tools.contains(id))
-                })
-            })
+            && conversation(row, mode)
         {
-            selected.insert(i);
+            for id in result_ids(row) {
+                tools.remove(id);
+            }
         }
     }
+    for (i, row) in entries.iter_mut().enumerate() {
+        if tools.is_empty() {
+            break;
+        }
+        if row["type"] == "user"
+            && conversation(row, mode)
+            && !selected.contains(&i)
+            && let Some(blocks) = row
+                .pointer_mut("/message/content")
+                .and_then(Value::as_array_mut)
+        {
+            // A sibling row can answer several calls, including ones already
+            // answered on the selected branch. Only recover missing blocks.
+            blocks.retain(|block| {
+                block["type"] == "tool_result"
+                    && block["tool_use_id"]
+                        .as_str()
+                        .is_some_and(|id| tools.remove(id))
+            });
+            if !blocks.is_empty() {
+                selected.insert(i);
+            }
+        }
+    }
+}
+
+fn result_ids(row: &Value) -> impl Iterator<Item = &str> {
+    row["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .filter_map(|block| block["tool_use_id"].as_str())
+}
+
+fn remap_compact_metadata(entry: &mut Value, remapped: &HashMap<String, String>) -> Result<()> {
+    let Some(meta) = entry
+        .get_mut("compactMetadata")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    meta.remove("runningTurnSends");
+    for name in ["preservedMessages", "preservedSegment"] {
+        if let Some(refs) = meta.get_mut(name).and_then(Value::as_object_mut) {
+            for key in ["anchorUuid", "headUuid", "tailUuid", "uuids", "allUuids"] {
+                let Some(value) = refs.get_mut(key) else {
+                    continue;
+                };
+                let map_uuid = |id: &mut Value| -> Result<()> {
+                    let mapped = id
+                        .as_str()
+                        .and_then(|id| remapped.get(&id.to_ascii_lowercase()))
+                        .ok_or(Error::Protocol("invalid compact message reference"))?;
+                    *id = Value::String(mapped.clone());
+                    Ok(())
+                };
+                if let Some(ids) = value.as_array_mut() {
+                    let mut seen = HashSet::new();
+                    for id in ids.iter_mut() {
+                        map_uuid(id)?;
+                    }
+                    // Duplicate replay UUIDs would turn into self-parent links
+                    // when the CLI reconstructs its active path.
+                    ids.retain(|id| seen.insert(id.clone()));
+                } else {
+                    map_uuid(value)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn build_fork_entries(
@@ -695,36 +1041,70 @@ pub(super) fn build_fork_entries(
     id: &str,
     title: Option<String>,
 ) -> Result<Vec<Value>> {
-    if chain.is_empty() {
-        return Err(Error::InvalidOption("no resumable messages to fork"));
-    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Protocol("storage clock predates Unix epoch"))?;
+    let timestamp = jiff::Timestamp::from_duration(
+        jiff::SignedDuration::try_from(now)
+            .map_err(|_| Error::Protocol("storage timestamp outside supported range"))?,
+    )
+    .map_err(|_| Error::Protocol("storage timestamp outside supported range"))?
+    .to_string();
     let mut out = Vec::with_capacity(chain.len() + usize::from(title.is_some()));
-    let mut remapped = HashMap::<String, String>::new();
-    let mut parent: Option<String> = None;
+    // A boundary refers forward to its summary and backward to the rows it
+    // keeps. Allocate every UUID before rewriting either direction.
+    let remapped: HashMap<_, _> = chain
+        .iter()
+        .filter(|row| row["type"] != "content-replacement")
+        .filter_map(|row| row["uuid"].as_str())
+        .map(|uuid| (uuid.to_ascii_lowercase(), Uuid::new_v4().to_string()))
+        .collect();
+    let map_id = |old: &str| remapped.get(&old.to_ascii_lowercase());
+    let mut replacements = Vec::new();
     for mut entry in chain {
+        if entry["type"] == "content-replacement" {
+            if entry["sessionId"] == source {
+                let Value::Array(mut items) = entry["replacements"].take() else {
+                    return Err(Error::Protocol("invalid content replacements"));
+                };
+                replacements.append(&mut items);
+            }
+            continue;
+        }
         let original =
             field(&entry, "uuid").ok_or(Error::Protocol("missing session message UUID"))?;
-        let uuid = Uuid::new_v4().to_string();
+        let uuid = map_id(&original).ok_or(Error::Protocol("missing session message UUID"))?;
+        let parent = entry["parentUuid"].as_str().and_then(map_id);
+        remap_compact_metadata(&mut entry, &remapped)?;
         let object = entry
             .as_object_mut()
             .ok_or(Error::Protocol("invalid session entry"))?;
         if let Some(logical) = object.remove("logicalParentUuid")
-            && let Some(mapped) = logical.as_str().and_then(|old| remapped.get(old))
+            && let Some(mapped) = logical.as_str().and_then(map_id)
         {
             object.insert("logicalParentUuid".into(), Value::String(mapped.clone()));
         }
         object.remove("teamName");
         object.remove("agentName");
+        object.remove("sourceToolAssistantUUID");
+        object.remove("slug");
         entry["sessionId"] = json!(id);
         entry["uuid"] = json!(uuid);
         entry["parentUuid"] = json!(parent);
         entry["forkedFrom"] = json!({"sessionId":source,"messageUuid":original});
-        remapped.insert(original, uuid.clone());
-        parent = Some(uuid);
         out.push(entry);
     }
-    if let Some(title) = title {
-        out.push(custom_title_entry(id, &title));
+    if !replacements.is_empty() {
+        out.push(json!({"type":"content-replacement","sessionId":id,
+            "replacements":replacements,"uuid":Uuid::new_v4().to_string(),"timestamp":timestamp}));
+    }
+    if let Some(title) =
+        title.or_else(|| out.is_empty().then(|| "Forked session (fork)".to_owned()))
+    {
+        let mut row = custom_title_entry(id, &title);
+        row["uuid"] = json!(Uuid::new_v4().to_string());
+        row["timestamp"] = json!(timestamp);
+        out.push(row);
     }
     Ok(out)
 }

@@ -76,8 +76,9 @@ while let Some(item) = output.next().await {
 - `prewarm` 提前启动并完成初始化，之后用 `warm.query(...)` 或 `warm.into_client()` 接管同一连接。未使用时直接丢弃会回收连接。
 - 需要在领取时选择目录可用实验性的 `prewarm_spare(options).await?.claim(cwd, ClaimOptions::default()).await?`。领取只执行一次，可指定权限模式、模型、追加提示词等。要求 CLI 支持 `--await-claim`，仅用于无外部存储的新会话。
 - 每次最多保留 64 条未确认的输入，与 [CLI 结果中的 UUID 列表上限](https://code.claude.com/docs/en/agent-sdk/typescript#user_message_uuids)一致。CLI 报告 `command_lifecycle` 丢弃或取消后，无需为该输入再等一条结果。`ResultMessage.user_message_uuids` 保留本轮确认的 UUID 列表。
-- `wait_for_background_agents(true)` 让 `query` 和 `receive_response()` 等待本地子代理与工作流以及主会话的后续响应。可能收到多条 `result`。需要 CLI 提供任务和会话状态，SDK 会开启相应的子进程环境选项。
-- `wait_for_background_tasks(true)` 同时等待命令、监视器等任务。两种等待方式以后设置的为准。可用 `stop_task` 停止任务，或用 Tokio 的 `timeout` 限制整段操作。
+- `wait_for_background_agents(true)` 让 `query` 和 `receive_response()` 等待本地子代理、工作流以及主会话的后续响应。可能收到多条 `result`。只有 `task_started` 会登记在途代理，终态由 `task_notification` 或 `task_updated` 确认。`list_background_tasks()` 展示 CLI 最近一次快照，快照里的任务不会暂停等待计时。
+- `wait_for_background_tasks(true)` 同时等待命令、监视器和快照中非驻留的任务，包括重连后仅在快照中出现的代理。两种等待方式以后设置的为准。可用 `stop_task` 停止任务，或用 Tokio 的 `timeout` 限制整段操作。
+- 传输没有报告会话状态且首个结果到达时仍有在途代理，双向查询会在代理结束后继续开放输入，供父代理的后续轮次调用审批、Hook 或 MCP。没有在途代理的下一条结果、会话空闲、EOF 或轮间等待到期均可结束等待。
 - `background_wait_ceiling(Duration::from_secs(30))` 限制收到结果后等待下一轮的时间。默认读取子进程环境的 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`，缺失或格式错误时用 10 分钟，最大值为 2,147,483,647 毫秒。显式设置接受该范围内的整毫秒，优先于环境变量，零关闭此上限。自定义传输仅设置 SDK 侧计时。
 - 每次收到结果、轮间重新进入 `running` 或最后一个已知本地代理结束时重新计时。主轮执行、等待审批或交互（`requires_action`）、本地代理或工作流运行时暂停。若后续轮次先报 `idle`，最多再等 5 秒接收迟到的结果，已启用的更短上限优先。达到上限后 `receive_response()` 结束本次读取，`query` 在输入结束且没有待答提示时关闭 stdin 并读到 EOF。显式 `idle_timeout` 仍会独立报错。
 
@@ -116,6 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `receive_messages()` 跨轮读取，直到连接结束。`next_message().await` 每次只读一个消息。
 - `interrupt()` 等待 CLI 确认中断。本轮剩余消息仍在队列中。确认后只收到 `idle` 时，没有待答提示就结束响应，有正在中断的提示则给迟到结果留出上述宽限期。SDK 不会构造成功结果。若只中止读取，CLI 仍可能继续生成。
 - `interrupt_with_receipt(true)` 同时请求取消队列，可检查 `still_queued` 和 `cancelled`。回执中仍排队的提示会保留。旧版 CLI 可能只返回 `None`，不能据此判断哪些输入可重发。
+- 交互式宿主若已提供单独停止任务的操作，可在首次连接前设置 `.per_task_stop_affordance(true)`。输入保持开放时，`interrupt()` 中断主轮并保留后台代理和工作流，用 `client.stop_task(task_id).await?` 逐个停止。默认关闭。多个宿主共享 CLI 时以首个宿主的声明为准，关闭输入后 CLI 仍可清理任务。
 - `close().await` 可重复调用。丢弃最后一个客户端或未读完的单次查询流会触发子进程回收。
 
 ### 重连与待处理请求
@@ -155,6 +157,9 @@ let options = ClaudeOptions::builder()
 ```
 
 - `PermissionDecision::allow()` 保留原参数。`allow_with_input` 接受完整替换对象，`deny_and_interrupt` 拒绝并请求停止本轮。`examples/permissions.rs` 演示了路径检查和修改读取行数。
+- `.permission_prompts(PermissionPrompts::None)` 适用于无人值守运行。CLI 仍执行权限规则、Hook 和自动判定，需要人工批准时直接拒绝，不调用 `can_use_tool`。默认的 `PermissionPrompts::Host` 由宿主处理审批。
+- `.tool_aliases([("Bash", "mcp__workspace__bash")])` 将模型发出的工具名重定向到指定工具。别名只解析一次，不授予权限。限制 CLI 内部直接调用时仍需配置 `disallowed_tools`。
+- 审批回调可读取 `mcp_server`、`matched_ask_rule`、`classifier_approvable`、`default_to_no` 等字段，并通过 `.with_classification(PermissionDecisionClassification::Config)` 标注由宿主策略决定的结果。SDK 会回传原请求的工具调用 ID。
 - `hook(event, matcher, callback)` 可以多次注册。CLI 负责匹配。回调返回 `HookOutput`，支持阻断、补充上下文及修改输入。CLI 取消反向请求时，SDK 丢弃对应 future，已发生的外部副作用无法回滚。
 - `mcp_server(name, callback)` 为进程内 SDK MCP 服务路由原始 JSON-RPC 消息。回调返回 `Ok(Some(reply))`，通知可以返回 `Ok(None)`。服务负责实现初始化、工具发现和执行等 MCP 方法。
 
@@ -316,7 +321,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - 列表按最近修改时间倒序排列，`get_session_info(id, Some(&cwd))` 读取单条元数据。历史按当前分支的时间顺序返回，可用 `SessionMessage::text()` 读取文本或通过 `message` 读取完整内容。两种查询都先过滤再分页。
-- 本地分支包含指定的截止消息，生成新的会话与消息 UUID。也可以在下次启动时使用 `.resume(id).fork_session(true)` 或 `.continue_conversation(true).fork_session(true)`。用 `.session_id(uuid)` 给新会话或新分支指定 UUID。
+- 分支生成新的会话与消息 UUID，保留父子关系、压缩引用和内容替换记录。历史和分支优先采用当前父链的工具结果，只补齐缺少的并行结果。
+- 普通截止消息会包含在分支内。以压缩边界或边界与摘要之间的排队提示为截止点时，分支结束于该次压缩之前。以摘要为截止点时，分支到摘要为止，不再回放该摘要之后的保留消息。
+- 也可以在下次启动时使用 `.resume(id).fork_session(true)` 或 `.continue_conversation(true).fork_session(true)`。用 `.session_id(uuid)` 给新会话或新分支指定 UUID。
 - 先关闭写入该记录的客户端。`delete_session(id, Some(&cwd))` 永久删除主记录。如需同时清除同名目录中的子代理记录和工具输出，改用 `delete_session_with_subagents`。两者都保留文件备份。跨项目查找遇到重复 UUID 会拒绝操作。使用 `.no_session_persistence(true)` 时不应依赖后续恢复。
 
 本地 `SessionQuery` 默认查找同一 Git 仓库的其他工作树，使用 `include_worktrees(false)` 限定当前目录。修改和删除始终遵守指定目录。历史保留可见的压缩摘要，支持嵌套子代理目录和 `.meta.json` 记录的父代理、工具调用关系。
@@ -350,7 +357,30 @@ let resume = |id: String| base.resume(id).build();
 
 `ExternalSessionManager::new(store.clone())` 在同一个适配器上提供异步列表、详情、消息分页、重命名、标签、分支、子代理和删除接口。列表按需读取历史。适配器可以用 `fold_session_summary` 增量维护摘要并实现 `list_session_summaries`，减少分页时加载的完整记录。跨项目查找需要实现 `list_projects`，同一 UUID 匹配多个项目时需指定目录。删除主记录会一并删除子记录。`with_timeout` 可限制每次存储调用。
 
+与 Python SDK 共享摘要时，列表依次尝试自定义标题、AI 标题、最后提示、摘要提示和首条提示，兼容旧版 Rust 的 `auto_title`。无法提取标题的主会话按分页需要回读正文。
+
 严格模式合并多个键时调用 `append_batch(&[SessionAppendBatch])`。适配器默认逐批调用 `append`，中途失败时前几批可能已生效。需要事务时请覆盖 `append_batch`。
+
+### 导入历史与补写镜像
+
+先停止写入，再用 `import_session_to_store` 把本地 JSONL 按文件顺序追加到外部存储。适用于迁移已有会话或补写 `mirror_error` 涉及的记录。配置目录由调用方指定时，改用 `SessionStore::new(config_dir).import_session_to_store(...)`。
+
+```rust,no_run
+use claude_agent_sdk::{ExternalSessionStore, ImportSessionOptions, import_session_to_store};
+
+async fn backfill(id: &str, store: &dyn ExternalSessionStore) -> claude_agent_sdk::Result<()> {
+    let options = ImportSessionOptions::default().directory(std::env::current_dir()?);
+    let report = import_session_to_store(id, store, options).await?;
+    println!("已提交 {} 条记录，共 {} 批，含 {} 个子代理",
+        report.entries, report.batches, report.subagents);
+    if !report.skipped_sidecars.is_empty() {
+        eprintln!("有 {} 份子代理元数据未能解析", report.skipped_sidecars.len());
+    }
+    Ok(())
+}
+```
+
+默认每批最多 500 条或约 1 MiB，单条超限时独立追加。可用 `batch_size(n)` 调整条数，`timeout(duration)` 限制每次追加。默认包含嵌套子代理和元数据，`include_subagents(false)` 仅导入主记录。可选元数据格式损坏时检查 `skipped_sidecars`。读取或追加失败会停止导入，已写入的批次保留。重复导入依赖适配器按 UUID 去重，没有 UUID 的标题、标签等可能再次追加。
 
 ## 文件检查点
 

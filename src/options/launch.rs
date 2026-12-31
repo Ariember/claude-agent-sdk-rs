@@ -248,6 +248,7 @@ impl ClaudeOptions {
                     | "--input-format"
                     | "--output-format"
                     | "--permission-prompt-tool"
+                    | "--permission-prompts"
                     | "--mcp-config"
                     | "--settings"
                     | "--initialize-fields"

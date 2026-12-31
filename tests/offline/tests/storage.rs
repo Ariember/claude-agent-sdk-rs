@@ -12,7 +12,8 @@ use claude_agent_sdk::{
     ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, Error, ExternalSessionManager,
     ExternalSessionStore, ForkSessionOptions, InMemorySessionStore, Message, SessionAppendBatch,
     SessionKey, SessionMessage, SessionMessageKind, SessionMirrorError, SessionMirrorFlushMode,
-    SessionMirrorMode, SessionMirrorOptions, SessionQuery, StoreFuture, StoredSession, query,
+    SessionMirrorMode, SessionMirrorOptions, SessionQuery, SessionSummaryEntry, StoreFuture,
+    StoredSession, fold_session_summary, query,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -789,6 +790,107 @@ async fn external_session_manager_redacts_errors_enforces_timeout_and_rejects_am
         .unwrap_err();
     assert!(matches!(err, Error::SessionStore { operation: "load" }));
     assert!(!format!("{err:?} {err}").contains("private"));
+}
+
+#[tokio::test]
+async fn shared_python_summaries_use_the_fast_path_and_unknown_titles_load_lazily() {
+    struct SharedStore(Vec<SessionSummaryEntry>);
+
+    impl ExternalSessionStore for SharedStore {
+        fn append<'a>(&'a self, _: &'a SessionKey, _: &'a [Value]) -> StoreFuture<'a, ()> {
+            unreachable!()
+        }
+
+        fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+            assert_eq!(key.session_id, MSG_3);
+            Box::pin(async {
+                Ok(Some(vec![
+                    json!({"type":"custom-title","customTitle":"fallback"}),
+                ]))
+            })
+        }
+
+        fn list_sessions<'a>(&'a self, _: &'a str) -> StoreFuture<'a, Vec<StoredSession>> {
+            Box::pin(async {
+                Ok(self
+                    .0
+                    .iter()
+                    .map(|s| StoredSession {
+                        session_id: s.session_id.clone(),
+                        mtime: s.mtime,
+                    })
+                    .collect())
+            })
+        }
+
+        fn list_session_summaries<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> StoreFuture<'a, Option<Vec<SessionSummaryEntry>>> {
+            Box::pin(async { Ok(Some(self.0.clone())) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let summaries = [
+        (ID, json!({"ai_title":"generated"})),
+        (ID_2, json!({"summary_hint":"summary"})),
+        (ID_3, json!({"custom_title":"named"})),
+        (MSG_1, json!({"auto_title":"legacy"})),
+        (
+            MSG_2,
+            json!({"custom_title":"","last_prompt":"recent","summary_hint":"older"}),
+        ),
+        (MSG_3, json!({"other_title":"unrecognized"})),
+        (MSG_4, json!({"is_sidechain":true,"ai_title":"hidden"})),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (id, data))| SessionSummaryEntry {
+        session_id: id.into(),
+        mtime: 100 - i as u64,
+        data,
+    })
+    .collect();
+    let manager = ExternalSessionManager::new(Arc::new(SharedStore(summaries)));
+    let sessions = manager
+        .list_sessions(SessionQuery::default().directory(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|s| s.summary.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "generated",
+            "summary",
+            "named",
+            "legacy",
+            "recent",
+            "fallback"
+        ]
+    );
+    assert_eq!(sessions[0].custom_title, None);
+
+    let key = SessionKey::new(dir.path(), ID).unwrap();
+    let prev = SessionSummaryEntry {
+        session_id: ID.into(),
+        mtime: 42,
+        data: json!({"ai_title":"kept","is_sidechain":false}),
+    };
+    let folded = fold_session_summary(
+        Some(&prev),
+        &key,
+        &[
+            json!({"type":"summary","summary":"hint"}),
+            json!({"type":"user","uuid":MSG_1,"message":{"role":"user","content":"first"}}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(folded.data["ai_title"], "kept");
+    assert_eq!(folded.data["summary_hint"], "hint");
+    assert_eq!(folded.data["first_prompt_locked"], true);
 }
 
 struct ContinueFixtureStore {

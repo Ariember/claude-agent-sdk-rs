@@ -230,7 +230,7 @@ async fn default_query_with_can_use_tool_keeps_stdin_open_for_background_agent()
     timeout(LIMIT, peer_done).await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn default_query_with_hook_keeps_stdin_open_without_session_state_and_ignores_shells() {
     let hook_called = Arc::new(AtomicUsize::new(0));
     let hook_counter = Arc::clone(&hook_called);
@@ -258,16 +258,18 @@ async fn default_query_with_hook_keeps_stdin_open_without_session_state_and_igno
         .await;
         peer.write_frame(&result_frame("initial", &[&uuid])).await;
 
-        peer.write_frame(&json!({
-            "type": "control_request",
-            "request_id": "hk-1",
-            "request": {
-                "subtype": "hook_callback",
-                "callback_id": "hook_0",
-                "input": {"hook_event_name": "PreToolUse", "tool_name": "Read"}
-            }
-        }))
-        .await;
+        let hook_request = |id: &str| {
+            json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "hook_callback",
+                    "callback_id": "hook_0",
+                    "input": {"hook_event_name": "PreToolUse", "tool_name": "Read"}
+                }
+            })
+        };
+        peer.write_frame(&hook_request("hk-1")).await;
         let reply = peer.read_frame().await.expect("hook reply before EOF");
         assert_eq!(reply["response"]["subtype"], "success");
         assert_eq!(reply["response"]["request_id"], "hk-1");
@@ -279,7 +281,18 @@ async fn default_query_with_hook_keeps_stdin_open_without_session_state_and_igno
             "status": "completed"
         }))
         .await;
-        // Shell sh-1 is never completed; query must still close stdin once ag-1 finishes.
+        // The terminal event wakes the parent. A control request in the
+        // follow-up turn must still be answered before closing stdin.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        peer.write_frame(&hook_request("hk-2")).await;
+        let reply = peer
+            .read_frame()
+            .await
+            .expect("follow-up hook reply before EOF");
+        assert_eq!(reply["response"]["subtype"], "success");
+        assert_eq!(reply["response"]["request_id"], "hk-2");
+        peer.write_frame(&result_frame("continued", &[])).await;
+        // Shell sh-1 never completes and must not hold the connection.
         assert!(peer.read_frame().await.is_none());
         peer.shutdown().await;
     });
@@ -301,9 +314,94 @@ async fn default_query_with_hook_keeps_stdin_open_without_session_state_and_igno
             results.push(r.result.unwrap());
         }
     }
-    assert_eq!(hook_called.load(Ordering::SeqCst), 1);
-    assert_eq!(results, ["initial"]);
+    assert_eq!(hook_called.load(Ordering::SeqCst), 2);
+    assert_eq!(results, ["initial", "continued"]);
     timeout(LIMIT, peer_done).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_up_approval_can_outlast_the_gap_even_after_an_early_idle() {
+    for early_idle in [false, true] {
+        let (transport, peer_done) =
+            transport_with(move |mut peer| async move {
+                peer.accept_initialize(json!({})).await;
+                let prompt = peer.read_frame().await.unwrap();
+                peer.write_frame(&json!({
+                "type":"system","subtype":"task_started","task_id":"agent","task_type":"local_agent"
+            })).await;
+                peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+                    .await;
+                if early_idle {
+                    peer.write_frame(&hidden_state("idle")).await;
+                }
+                peer.write_frame(&json!({
+                "type":"system","subtype":"task_notification","task_id":"agent","status":"completed"
+            })).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                peer.send_permission_and_expect_allow("slow", "Read").await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                peer.write_frame(&result_frame("continued", &[])).await;
+                assert!(peer.read_frame().await.is_none());
+            });
+        let options = ClaudeOptions::builder()
+            .custom_transport(transport)
+            .can_use_tool(|_| async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                PermissionDecision::allow()
+            })
+            .background_wait_ceiling(Duration::from_secs(2))
+            .build();
+        let mut output = query("delegate", options).await.unwrap();
+        let mut results = Vec::new();
+        while let Some(item) = timeout(Duration::from_secs(10), output.next())
+            .await
+            .unwrap()
+        {
+            if let Message::Result(result) = item.unwrap() {
+                results.push(result.result.unwrap());
+            }
+        }
+        assert_eq!(results, ["first", "continued"]);
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stateless_follow_up_ceiling_starts_when_the_last_agent_finishes() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let prompt = peer.read_frame().await.unwrap();
+        peer.write_frame(&json!({
+            "type":"system", "subtype":"task_started", "task_id":"workflow", "task_type":"local_workflow"
+        })).await;
+        peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+            .await;
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        peer.write_frame(&json!({
+            "type":"system", "subtype":"task_updated", "task_id":"workflow", "patch":{"status":"completed"}
+        })).await;
+        let end = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        peer.send_permission_and_expect_allow("after-agent", "Read")
+            .await;
+        assert!(peer.read_frame().await.is_none());
+        assert_eq!(end.elapsed(), Duration::from_secs(2));
+    });
+    let options = ClaudeOptions::builder()
+        .custom_transport(transport)
+        .can_use_tool(|_| async { PermissionDecision::allow() })
+        .background_wait_ceiling(Duration::from_secs(2))
+        .build();
+    let mut output = query_stream(stream::iter(["start"]), options)
+        .await
+        .unwrap();
+    while let Some(item) = timeout(Duration::from_secs(12), output.next())
+        .await
+        .unwrap()
+    {
+        item.unwrap();
+    }
+    peer_done.await.unwrap();
 }
 
 #[tokio::test]
@@ -937,6 +1035,184 @@ async fn list_background_tasks_excludes_foreground_task_started() {
 
     client.close().await.unwrap();
     timeout(LIMIT, peer_done).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_only_agents_cannot_suspend_the_ceiling_or_hide_a_live_agent() {
+    for (all, started, expected_secs) in [(false, false, 0), (true, false, 2), (false, true, 8)] {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let prompt = peer.read_frame().await.unwrap();
+            peer.write_frame(&hidden_state("running")).await;
+            if started {
+                peer.write_frame(&json!({
+                    "type":"system","subtype":"task_started","task_id":"live","task_type":"local_agent"
+                })).await;
+            }
+            peer.write_frame(&json!({
+                "type":"system","subtype":"background_tasks_changed",
+                "tasks":[{"task_id":"observer","task_type":"local_agent"}]
+            }))
+            .await;
+            peer.write_frame(&result_frame("first", &[prompt["uuid"].as_str().unwrap()]))
+                .await;
+            peer.write_frame(&hidden_state("idle")).await;
+            if started {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                peer.write_frame(&json!({
+                    "type":"system","subtype":"task_notification","task_id":"live","status":"completed"
+                })).await;
+            }
+            assert!(peer.read_frame().await.is_none());
+        });
+        let options = ClaudeOptions::builder()
+            .custom_transport(transport)
+            .background_wait_ceiling(Duration::from_secs(2));
+        let options = if all {
+            options.wait_for_background_tasks(true)
+        } else {
+            options.wait_for_background_agents(true)
+        };
+        let client = ClaudeClient::connect(options.build()).await.unwrap();
+        client.send_message("go").await.unwrap();
+        let mut output = client.receive_response();
+        let start = tokio::time::Instant::now();
+        let mut results = Vec::new();
+        while let Some(item) = timeout(Duration::from_secs(12), output.next())
+            .await
+            .unwrap()
+        {
+            if let Message::Result(result) = item.unwrap() {
+                results.push(result.result.unwrap());
+            }
+        }
+        assert_eq!(results, ["first"]);
+        assert_eq!(start.elapsed(), Duration::from_secs(expected_secs));
+        assert_eq!(client.list_background_tasks()[0].task_id, "observer");
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn per_task_stop_preserves_a_workflow_until_individually_stopped() {
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        let init = peer.accept_initialize(json!({})).await;
+        assert_eq!(init["request"]["perTaskStopAffordance"], true);
+        let first = peer.read_frame().await.unwrap();
+        peer.write_frame(&hidden_state("running")).await;
+        peer.write_frame(&json!({
+            "type":"system","subtype":"task_started","task_id":"work","task_type":"local_workflow"
+        }))
+        .await;
+        let interrupt = peer.read_frame().await.unwrap();
+        assert_eq!(interrupt["request"], json!({"subtype":"interrupt"}));
+        peer.write_frame(&json!({"type":"control_response","response":{
+            "subtype":"success","request_id":interrupt["request_id"],
+            "response":{"still_queued":[],"cancelled":[first["uuid"]]}
+        }}))
+        .await;
+        peer.write_frame(&hidden_state("idle")).await;
+        let next = peer.read_frame().await.unwrap();
+        peer.write_frame(&result_frame("second", &[next["uuid"].as_str().unwrap()]))
+            .await;
+        let stop = peer.read_frame().await.unwrap();
+        assert_eq!(
+            stop["request"],
+            json!({"subtype":"stop_task","task_id":"work"})
+        );
+        peer.write_frame(&json!({"type":"control_response","response":{
+            "subtype":"success","request_id":stop["request_id"],"response":{}
+        }}))
+        .await;
+        peer.write_frame(&json!({
+            "type":"system","subtype":"task_notification","task_id":"work","status":"stopped"
+        }))
+        .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let client = ClaudeClient::connect(
+        ClaudeOptions::builder()
+            .custom_transport(transport)
+            .per_task_stop_affordance(true)
+            .wait_for_background_agents(true)
+            .background_wait_ceiling(Duration::from_secs(1))
+            .build(),
+    )
+    .await
+    .unwrap();
+    client.send_message("first").await.unwrap();
+    let mut first = client.receive_response();
+    assert!(
+        matches!(first.next().await, Some(Ok(Message::System(s))) if s.subtype == "task_started")
+    );
+    client.interrupt().await.unwrap();
+    assert!(timeout(LIMIT, first.next()).await.unwrap().is_none());
+    client.send_message("second").await.unwrap();
+    let mut second = client.receive_response();
+    assert_eq!(second.next().await.unwrap().unwrap().text(), Some("second"));
+    assert!(timeout(LIMIT, second.next()).await.is_err());
+    client.stop_task("work").await.unwrap();
+    assert!(
+        matches!(second.next().await, Some(Ok(Message::System(s))) if s.task_id() == Some("work"))
+    );
+    assert!(timeout(LIMIT, second.next()).await.unwrap().is_none());
+    client.close().await.unwrap();
+    peer_done.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn per_task_stop_finishes_the_interrupted_result_in_either_ack_order() {
+    for ack_first in [false, true] {
+        let (transport, peer_done) = transport_with(move |mut peer| async move {
+            peer.accept_initialize(json!({})).await;
+            let first = peer.read_frame().await.unwrap();
+            peer.write_frame(&hidden_state("running")).await;
+            peer.write_frame(&json!({
+                "type":"system","subtype":"task_started","task_id":"work","task_type":"local_agent"
+            }))
+            .await;
+            let interrupt = peer.read_frame().await.unwrap();
+            let ack = json!({"type":"control_response","response":{
+                "subtype":"success","request_id":interrupt["request_id"],"response":{}
+            }});
+            let result = result_frame("stopped", &[first["uuid"].as_str().unwrap()]);
+            let (a, b) = if ack_first {
+                (ack, result)
+            } else {
+                (result, ack)
+            };
+            peer.write_frame(&a).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer.write_frame(&b).await;
+            peer.write_frame(&hidden_state("idle")).await;
+            assert!(peer.read_frame().await.is_none());
+        });
+        let client = ClaudeClient::connect(
+            ClaudeOptions::builder()
+                .custom_transport(transport)
+                .per_task_stop_affordance(true)
+                .wait_for_background_agents(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+        client.send_message("first").await.unwrap();
+        let mut turn = client.receive_response();
+        assert!(
+            matches!(turn.next().await, Some(Ok(Message::System(s))) if s.subtype == "task_started")
+        );
+        let drain = async {
+            assert_eq!(turn.next().await.unwrap().unwrap().text(), Some("stopped"));
+            assert!(turn.next().await.is_none());
+        };
+        let (ack, ()) = timeout(LIMIT, async { tokio::join!(client.interrupt(), drain) })
+            .await
+            .unwrap();
+        ack.unwrap();
+        client.close().await.unwrap();
+        peer_done.await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -41,11 +41,36 @@ pub enum UserDialogResult {
     Cancelled,
 }
 
+/// Origin of an MCP tool. Treat unknown sources as untrusted configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerProvenance {
+    pub name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_in: Option<bool>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+/// An explicit ask rule that caused a prompt, possibly under another tool name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchedAskRule {
+    pub source: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_content: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
 /// Incoming control request for tool permission checks (`subtype = "can_use_tool"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolPermissionRequest {
     /// Name of the tool requesting permission.
     pub tool_name: String,
+    /// Trust the server source independently of the tool name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<McpServerProvenance>,
     /// Tool input payload (must be a JSON object).
     #[serde(deserialize_with = "deserialize_json_object")]
     pub input: Value,
@@ -61,6 +86,15 @@ pub struct ToolPermissionRequest {
     /// Optional reason describing why the permission check was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_reason: Option<String>,
+    /// Structured reason such as `safetyCheck` or `subcommandResults`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason_type: Option<String>,
+    /// False requires manual consent. Absent when there is no safety check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_approvable: Option<bool>,
+    /// User policy requires an explicit prompt, regardless of the reason text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_ask_rule: Option<MatchedAskRule>,
     /// Optional subagent identifier if triggered inside a subagent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -73,6 +107,18 @@ pub struct ToolPermissionRequest {
     /// Optional human-readable subtitle for the permission UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Open the prompt on its decline action and avoid one-key approval.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default_to_no: bool,
+    /// Do not offer to persist a grant for this request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub suppress_always_allow_rule: bool,
+    /// The user must open the session to answer this request.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_user_interaction: bool,
+    /// The CLI can continue before the host replies.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub non_blocking: bool,
     /// `true` when auto mode's safety check did not run and the CLI fell back to `can_use_tool`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_mode_unchecked: bool,
@@ -120,6 +166,20 @@ where
     }
 }
 
+/// Origin of a permission answer recorded by the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecisionClassification {
+    /// A person approved this invocation.
+    UserTemporary,
+    /// A person granted persistent permission, including reuse of that grant.
+    UserPermanent,
+    /// A person declined this invocation.
+    UserReject,
+    /// Host policy decided without asking a person.
+    Config,
+}
+
 /// Decision returned by a tool permission callback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PermissionDecision {
@@ -139,6 +199,11 @@ pub enum PermissionDecision {
         message: String,
         /// When `true`, interrupts the current turn.
         interrupt: bool,
+    },
+    /// Attach the origin of a decision without changing its effect.
+    Classified {
+        decision: Box<Self>,
+        classification: PermissionDecisionClassification,
     },
 }
 
@@ -206,12 +271,32 @@ impl PermissionDecision {
         }
     }
 
+    /// Record how this decision was made. Omit to use the CLI's inference.
+    pub fn with_classification(self, classification: PermissionDecisionClassification) -> Self {
+        let decision = match self {
+            Self::Classified { decision, .. } => decision,
+            other => Box::new(other),
+        };
+        Self::Classified {
+            decision,
+            classification,
+        }
+    }
+
     /// Converts this decision into the control protocol wire payload.
     ///
     /// Returns a static error without leaking argument contents if the input is not a JSON object,
     /// if any permission update is invalid, or if a deny message is empty/whitespace.
     pub(crate) fn into_wire(self, original_input: Value) -> Result<Value, &'static str> {
         match self {
+            Self::Classified {
+                decision,
+                classification,
+            } => {
+                let mut reply = decision.into_wire(original_input)?;
+                reply["decisionClassification"] = serde_json::json!(classification);
+                Ok(reply)
+            }
             Self::AllowWithPermissions {
                 updated_input,
                 updated_permissions,

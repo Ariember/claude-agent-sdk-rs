@@ -99,13 +99,14 @@ impl ClaudeClient {
         let idle_timeout = options.idle_timeout;
         let background_ceiling = options.background_wait_ceiling();
         let wait = options.wait;
+        let tasks = TaskState::new(options.extensions.per_task_stop_affordance);
         let (control, messages, init) = Control::connect(options).await?;
         Ok(Self(Arc::new(Session {
             control,
             inbox: Mutex::new(Inbox {
                 messages,
                 buffered: VecDeque::new(),
-                tasks: TaskState::default(),
+                tasks,
                 ended: false,
             }),
             ledger: StdMutex::new(PromptLedger::default()),
@@ -326,6 +327,8 @@ impl ClaudeClient {
     }
 
     /// Ask the running turn to stop. The turn's final messages remain in the inbox.
+    /// With `per_task_stop_affordance(true)` on an interactive session, use
+    /// [`Self::stop_task`] to stop individual background agents.
     pub async fn interrupt(&self) -> Result<()> {
         self.interrupt_with_receipt(false).await?;
         Ok(())
@@ -456,6 +459,40 @@ impl BackgroundWait {
             None => read.await.map(Some),
         }
     }
+
+    // Peers without session state cannot signal requires_action. Do not
+    // close their input while a callback is still computing or flushing its
+    // reply. Keep polling the same read so its idle timeout and EOF still win.
+    async fn read_query<T>(
+        &mut self,
+        control: &Control,
+        turn_open: bool,
+        read: impl Future<Output = Result<T>>,
+    ) -> Result<Option<T>> {
+        tokio::pin!(read);
+        loop {
+            if let Some(item) = self.read(&mut read).await? {
+                return Ok(Some(item));
+            }
+            if !*control.callbacks_active.borrow() {
+                return Ok(None);
+            }
+            let mut active = control.callbacks_active.clone();
+            tokio::select! {
+                item = &mut read => return item.map(Some),
+                drained = async { active.wait_for(|busy| !busy).await.is_ok() } => {
+                    if !drained {
+                        return read.await.map(Some);
+                    }
+                    if turn_open {
+                        self.allow_late_result();
+                    } else {
+                        self.until = self.ceiling.map(|limit| Instant::now() + limit);
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct ResponseState<'a> {
@@ -472,6 +509,11 @@ struct ResponseState<'a> {
 impl ResponseState<'_> {
     fn boundary(&self, tasks: &mut TaskState) -> Option<ResponseRead> {
         let mut ledger = self.client.ledger();
+        if self.waiting && !self.turn_open && tasks.foreground_interrupted(&ledger) {
+            // The requested turn has ended. Keep tracking its surviving
+            // agents on this connection, independently of the current read.
+            return Some(ResponseRead::End);
+        }
         if ledger.interrupted_idle() {
             if !self.interrupt_grace {
                 tasks.finish_interrupted_agents();
@@ -642,6 +684,7 @@ impl PrewarmedClient {
             started: false,
             waits_without_prompt: false,
             saw_result: false,
+            awaiting_agent_follow_up: false,
             turn_open: false,
             bg_busy: false,
             queued_turns: 0,
@@ -670,6 +713,7 @@ struct Query {
     started: bool,
     waits_without_prompt: bool,
     saw_result: bool,
+    awaiting_agent_follow_up: bool,
     turn_open: bool,
     bg_busy: bool,
     queued_turns: u64,
@@ -730,6 +774,7 @@ impl Query {
     fn can_close(&self) -> bool {
         self.input.is_none()
             && self.client.unanswered_prompts() == 0
+            && !self.awaiting_agent_follow_up
             && !self.turn_open
             && !self.bg_busy
             && self.queued_turns == 0
@@ -800,7 +845,11 @@ impl Query {
             } else {
                 let read = Self::read_next(&self.client, wait, true);
                 let next = if self.client.unanswered_prompts() == 0 {
-                    let Some(next) = self.clock.read(read).await? else {
+                    let Some(next) = self
+                        .clock
+                        .read_query(self.client.control(), self.turn_open, read)
+                        .await?
+                    else {
                         // No further input or outstanding prompt. Drain any
                         // final frames and propagate errors during shutdown.
                         self.client.control().transport.begin_close();
@@ -830,6 +879,9 @@ impl Query {
             self.session_state = item.session_state;
             if item.effect.is_result {
                 self.saw_result = true;
+                // Older peers report idle at every turn or not at all. A
+                // terminal agent event can still wake the parent for a turn.
+                self.awaiting_agent_follow_up = wait != Wait::FirstResult && item.agents_running;
                 self.turn_open = false;
                 self.queued_turns = item.effect.queued_turns;
             } else if item.effect.starts_main_turn {
@@ -837,6 +889,9 @@ impl Query {
             } else if item.effect.session_state_changed
                 && self.session_state == Some(SessionStateKind::Idle)
             {
+                if !item.agents_running {
+                    self.awaiting_agent_follow_up = false;
+                }
                 self.queued_turns = 0;
             }
             if self.saw_result && wait != Wait::FirstResult {

@@ -27,7 +27,7 @@ pub use mcp::{
 };
 pub use message::*;
 pub use options::{
-    ClaudeOptions, ClaudeOptionsBuilder, Effort, HookFailure, PermissionMode,
+    ClaudeOptions, ClaudeOptionsBuilder, Effort, HookFailure, PermissionMode, PermissionPrompts,
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY, SandboxAwsPair, SandboxCredentialDecode,
     SandboxCredentialEnvVarEntry, SandboxCredentialFileEntry, SandboxCredentialMode,
     SandboxCredentialsConfig, SandboxCredentialsPreset, SandboxExtractNoMatch,

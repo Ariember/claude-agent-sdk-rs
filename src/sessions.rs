@@ -6,8 +6,10 @@
 //! using synchronous standard-library filesystem APIs without spawning the CLI.
 
 mod external;
+mod import;
 mod mirror;
 pub use external::*;
+pub use import::{ImportSessionOptions, ImportSessionResult, import_session_to_store};
 pub(crate) use mirror::SessionMirror;
 pub use mirror::{
     SessionMirrorError, SessionMirrorFlushMode, SessionMirrorMode, SessionMirrorOptions,
@@ -96,7 +98,9 @@ impl SessionQuery {
 pub struct ForkSessionOptions {
     /// Restrict source session lookup to this working directory.
     pub directory: Option<PathBuf>,
-    /// Slice the forked conversation chain up to this message UUID (inclusive).
+    /// Include the message at this UUID. A compaction summary excludes later
+    /// retained messages. A compaction boundary or a prompt queued before its
+    /// summary cuts the fork just before that boundary.
     pub up_to_message_id: Option<String>,
     /// Optional custom title appended to the forked transcript.
     pub title: Option<String>,
@@ -124,7 +128,8 @@ impl ForkSessionOptions {
 pub struct SessionInfo {
     /// Canonical session UUID matching the `<session_id>.jsonl` file stem.
     pub session_id: String,
-    /// Display summary (`custom_title`, else `summary`/`ai_title`, else `last_prompt`, else `first_prompt`).
+    /// Display summary, preferring custom title, AI title, last prompt,
+    /// summary hint, then first prompt.
     pub summary: String,
     /// File modification timestamp in milliseconds since the Unix epoch.
     pub last_modified: u64,
@@ -246,7 +251,7 @@ impl SessionStore {
             .as_deref()
             .map(|dir| resolve_directory_scopes(dir, options.include_worktrees))
             .transpose()?;
-        for file in self.files_in_scopes(scopes.as_deref(), None)? {
+        for file in self.files_in_scopes(scopes.as_deref(), None, Lookup::Session)? {
             let Some(info) = file.info else { continue };
             if by_id
                 .get(&file.id)
@@ -346,7 +351,11 @@ impl SessionStore {
             None if saw_symlink_dir => return Err(symlink_or_invalid_error()),
             None => return Err(subagent_not_found()),
         };
-        let parent = read_subagent_sidecar(&found.path, &found.canonical_parent, agent_id)?;
+        let parent = read_subagent_sidecar(&found.path, &found.canonical_parent, agent_id)?
+            .as_ref()
+            .map(transcript::parse_subagent_parent)
+            .transpose()?
+            .unwrap_or_default();
         let chain = transcript::chain(&found.path, None, transcript::ChainMode::Subagent)?;
         Ok(options.page(chain.into_iter().filter_map(|entry| {
             transcript::message(
@@ -439,7 +448,8 @@ impl SessionStore {
     }
 
     /// Copy a resumable branch under a fresh UUID. The original transcript and
-    /// its file checkpoints are never modified. The cutoff message is included.
+    /// its file checkpoints are never modified. See [`ForkSessionOptions`]
+    /// for cutoffs around compaction.
     pub fn fork_session(
         &self,
         session_id: &str,
@@ -460,7 +470,7 @@ impl SessionStore {
         let file = self
             .find(session_id, options.directory.as_deref())?
             .ok_or_else(session_not_found)?;
-        let chain = transcript::chain(&file.path, cutoff, transcript::ChainMode::Main)?;
+        let chain = transcript::chain(&file.path, cutoff, transcript::ChainMode::Fork)?;
         let title = options
             .title
             .map(|title| title.trim().to_owned())
@@ -488,9 +498,19 @@ impl SessionStore {
         directory: Option<&Path>,
         include_worktrees: bool,
     ) -> Result<Option<TranscriptFile>> {
+        self.resolve_session(session_id, directory, include_worktrees, Lookup::Session)
+    }
+
+    fn resolve_session(
+        &self,
+        session_id: &str,
+        directory: Option<&Path>,
+        include_worktrees: bool,
+        lookup: Lookup,
+    ) -> Result<Option<TranscriptFile>> {
         let id = parse_strict_uuid(session_id)?.to_string();
         let Some(dir) = directory else {
-            let mut files = self.files_in_scopes(None, Some(&id))?;
+            let mut files = self.files_in_scopes(None, Some(&id), lookup)?;
             if files.len() > 1 {
                 return Err(Error::InvalidOption(
                     "ambiguous session ID; specify a unique project directory",
@@ -500,7 +520,7 @@ impl SessionStore {
         };
         let primary = normalize_directory(dir)?;
         let mut primary_files =
-            self.files_in_scopes(Some(std::slice::from_ref(&primary)), Some(&id))?;
+            self.files_in_scopes(Some(std::slice::from_ref(&primary)), Some(&id), lookup)?;
         if primary_files.len() > 1 {
             return Err(Error::InvalidOption(
                 "ambiguous session ID; specify a unique project directory",
@@ -516,7 +536,7 @@ impl SessionStore {
         if siblings.is_empty() {
             return Ok(None);
         }
-        let mut sibling_files = self.files_in_scopes(Some(&siblings), Some(&id))?;
+        let mut sibling_files = self.files_in_scopes(Some(&siblings), Some(&id), lookup)?;
         if sibling_files.len() > 1 {
             return Err(Error::InvalidOption(
                 "ambiguous session ID; specify a unique project directory",
@@ -557,10 +577,11 @@ impl SessionStore {
         &self,
         scopes: Option<&[String]>,
         id: Option<&str>,
+        lookup: Lookup,
     ) -> Result<Vec<TranscriptFile>> {
         let mut files = Vec::new();
         for project in self.project_dirs_for_scopes(scopes)? {
-            for entry in fs::read_dir(project)? {
+            for entry in fs::read_dir(&project)? {
                 let entry = entry?;
                 let name = entry.file_name();
                 let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
@@ -581,16 +602,24 @@ impl SessionStore {
                     continue;
                 }
                 let canonical = uuid.to_string();
-                let info = transcript::info(&path, &meta, &canonical)?;
+                let transcript::ExtractedMetadata { info, cwd } =
+                    transcript::info(&path, &meta, &canonical)?;
                 // Sanitization maps different paths (e.g. a-b and a_b) to
-                // the same directory. Resolve the scope from the actual cwd.
-                if let Some(allowed) = scopes
-                    && !info
-                        .as_ref()
-                        .and_then(|info| info.cwd.as_deref())
-                        .is_some_and(|cwd| allowed.iter().any(|target| paths_match(cwd, target)))
-                {
-                    continue;
+                // the same directory. Raw imports can lack a display summary
+                // or even a cwd. In that case require an exact project key,
+                // never a legacy hash-prefix match.
+                if let Some(allowed) = scopes {
+                    let matches = match (lookup, cwd.as_deref()) {
+                        (Lookup::Session, _) if info.is_none() => false,
+                        (_, Some(cwd)) => allowed.iter().any(|target| paths_match(cwd, target)),
+                        (Lookup::Import, None) => allowed.iter().any(|target| {
+                            filename_matches(project.file_name(), &sanitize_path_str(target))
+                        }),
+                        _ => false,
+                    };
+                    if !matches {
+                        continue;
+                    }
                 }
                 files.push(TranscriptFile {
                     id: canonical,
@@ -676,6 +705,12 @@ impl SessionQuery {
             .take(self.limit.unwrap_or(usize::MAX))
             .collect()
     }
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Session,
+    Import,
 }
 
 struct TranscriptFile {
@@ -925,22 +960,39 @@ fn read_subagent_sidecar(
     transcript_path: &Path,
     canonical_parent: &Path,
     agent_id: &str,
-) -> Result<transcript::SubagentParent> {
+) -> Result<Option<Value>> {
     let expected_name = format!("agent-{agent_id}.meta.json");
     let sidecar = transcript_path.with_file_name(&expected_name);
-    let meta = match fs::symlink_metadata(&sidecar) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(transcript::SubagentParent::default());
+    let file = match open_verified_file(&sidecar, canonical_parent, &expected_name) {
+        Ok(file) => file,
+        Err(Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
+    if file.metadata()?.len() > MAX_SIDECAR_BYTES {
+        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
+    }
+    Ok(Some(serde_json::from_slice(&buf)?))
+}
+
+fn open_verified_file(
+    path: &Path,
+    canonical_parent: &Path,
+    expected_name: &str,
+) -> Result<fs::File> {
+    let meta = fs::symlink_metadata(path)?;
     if is_link(&meta) || !meta.is_file() {
         return Err(symlink_or_invalid_error());
     }
-    let canonical_sidecar = fs::canonicalize(&sidecar)?;
-    if canonical_sidecar.parent() != Some(canonical_parent)
-        || !filename_matches(canonical_sidecar.file_name(), &expected_name)
+    let canonical = fs::canonicalize(path)?;
+    if canonical.parent() != Some(canonical_parent)
+        || !filename_matches(canonical.file_name(), expected_name)
     {
         return Err(symlink_or_invalid_error());
     }
@@ -952,25 +1004,12 @@ fn read_subagent_sidecar(
         // FILE_FLAG_OPEN_REPARSE_POINT avoids following a reparse point if swapped in.
         options.custom_flags(0x0020_0000);
     }
-    let file = options.open(&sidecar)?;
+    let file = options.open(path)?;
     let opened_meta = file.metadata()?;
     if is_link(&opened_meta) || !opened_meta.is_file() {
         return Err(symlink_or_invalid_error());
     }
-    if opened_meta.len() > MAX_SIDECAR_BYTES {
-        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_SIDECAR_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_SIDECAR_BYTES {
-        return Err(Error::Protocol("subagent metadata sidecar exceeds limit"));
-    }
-    let parsed: Value = serde_json::from_slice(&buf).map_err(|error| Error::Json {
-        line: error.line(),
-        column: error.column(),
-        category: error.classify(),
-    })?;
-    transcript::parse_subagent_parent(&parsed)
+    Ok(file)
 }
 
 fn filename_matches(actual: Option<&OsStr>, expected: &str) -> bool {

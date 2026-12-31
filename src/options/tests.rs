@@ -64,6 +64,44 @@ fn checked(builder: ClaudeOptionsBuilder) -> ClaudeOptions {
     options
 }
 
+#[test]
+fn typed_permission_prompts_preserve_explicit_host_and_reject_overrides() {
+    let host = checked(
+        ClaudeOptions::builder()
+            .can_use_tool(|_| async { PermissionDecision::allow() })
+            .permission_prompts(PermissionPrompts::Host),
+    );
+    assert!(host.args().contains(&"--permission-prompts=host".into()));
+    assert!(host.handlers.needs_bidirectional_input());
+    invalid(
+        ClaudeOptions::builder()
+            .permission_prompts(PermissionPrompts::None)
+            .extra_args(["--permission-prompts=host"]),
+    );
+}
+
+#[test]
+fn aliases_and_per_task_stop_are_opt_in_initialize_fields() {
+    let base = ClaudeOptions::builder().per_task_stop_affordance(true);
+    let opts = checked(base.clone().tool_aliases([("A", "B"), ("B", "A")]));
+    let fields = opts.extensions.initialize_fields(&opts).unwrap();
+    assert_eq!(fields["toolAliases"], json!({"A":"B","B":"A"}));
+    assert_eq!(fields["perTaskStopAffordance"], true);
+    assert_eq!(opts.args(), ClaudeOptions::default().args());
+    let disabled = checked(base.per_task_stop_affordance(false));
+    assert!(
+        disabled
+            .extensions
+            .initialize_fields(&disabled)
+            .unwrap()
+            .is_empty()
+    );
+    for bad in ["", " ", "secret\r", "a b"] {
+        invalid(ClaudeOptions::builder().tool_aliases([(bad, "Read")]));
+        invalid(ClaudeOptions::builder().tool_aliases([("Read", bad)]));
+    }
+}
+
 fn invalid(builder: ClaudeOptionsBuilder) {
     let err = builder.build().validate().unwrap_err();
     assert!(matches!(err, Error::InvalidOption(_)));

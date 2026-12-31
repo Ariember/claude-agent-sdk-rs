@@ -605,6 +605,79 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
 }
 
 #[tokio::test]
+#[ignore = "requires the native Claude CLI, resumes a compacted fork against a loopback model"]
+async fn local_compact_fork_restores_kept_context() -> TestResult {
+    use claude_agent_sdk::SessionKey;
+    use std::io::Write;
+
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config");
+    let project = config
+        .join("projects")
+        .join(SessionKey::project_key(dir.path())?);
+    std::fs::create_dir_all(&project)?;
+    let [session, old, kept, boundary, summary, after] =
+        std::array::from_fn(|_| uuid::Uuid::new_v4().to_string());
+    let mut source = std::fs::File::create(project.join(format!("{session}.jsonl")))?;
+    for (i, mut row) in [
+        json!({"type":"user","uuid":old,"parentUuid":null,
+            "message":{"role":"user","content":"pre-compact-discarded"}}),
+        json!({"type":"assistant","uuid":kept,"parentUuid":old,
+            "message":{"role":"assistant","id":"msg_kept","type":"message","model":"claude-sonnet-4-6",
+                "content":[{"type":"text","text":"pre-compact-kept"}],"stop_reason":"end_turn"}}),
+        json!({"type":"system","subtype":"compact_boundary","uuid":boundary,
+            "parentUuid":null,"logicalParentUuid":kept,
+            "compactMetadata":{"trigger":"manual","preTokens":100,
+                "preservedMessages":{"anchorUuid":summary,"uuids":[kept],"allUuids":[kept]}}}),
+        json!({"type":"user","uuid":summary,"parentUuid":boundary,"isCompactSummary":true,
+            "message":{"role":"user","content":"compaction-summary"}}),
+        json!({"type":"user","uuid":after,"parentUuid":summary,
+            "message":{"role":"user","content":"post-compact-prompt"}}),
+    ].into_iter().enumerate() {
+        row["sessionId"] = json!(session);
+        row["cwd"] = json!(dir.path());
+        row["timestamp"] = json!(format!("2026-01-01T00:00:0{i}.000Z"));
+        row["isSidechain"] = json!(false);
+        writeln!(source, "{row}")?;
+    }
+    drop(source);
+    let fork = SessionStore::new(config).fork_session(
+        &session,
+        ForkSessionOptions::default().directory(dir.path()),
+    )?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .no_session_persistence(false)
+        .resume(&fork.session_id)
+        .tools(Vec::<String>::new())
+        .build();
+    let model = support::serve(listener, 1, |_, body| {
+        let history = body["messages"].to_string();
+        assert!(!history.contains("pre-compact-discarded"));
+        let summary = history.find("compaction-summary").expect("missing summary");
+        let kept = history.find("pre-compact-kept").expect("lost kept message");
+        let after = history
+            .find("post-compact-prompt")
+            .expect("missing later turn");
+        assert!(summary < kept && kept < after);
+        Reply::Text("restored")
+    });
+    let verify = async {
+        let mut stream = query("continue", options).await?;
+        let mut reply = None;
+        while let Some(item) = stream.next().await {
+            if let Message::Result(result) = item? {
+                assert!(!result.is_error);
+                reply = result.result;
+            }
+        }
+        assert_eq!(reply.as_deref(), Some("restored"));
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
 #[ignore = "requires the native Claude CLI and Bash, stops a temporary sleep task"]
 async fn local_stop_running_task() -> TestResult {
     let dir = tempfile::tempdir()?;

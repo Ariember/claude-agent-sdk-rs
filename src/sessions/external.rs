@@ -261,6 +261,17 @@ enum ListingSlot {
 }
 
 impl ListingSlot {
+    fn pending(project: &str, session_id: String, mtime: u64) -> Self {
+        Self::Pending {
+            key: SessionKey {
+                project_key: project.to_owned(),
+                session_id,
+                subpath: None,
+            },
+            mtime,
+        }
+    }
+
     fn session_id(&self) -> &str {
         match self {
             Self::Ready(info) => &info.session_id,
@@ -362,78 +373,53 @@ impl ExternalSessionManager {
                     self.store.list_sessions(&project_key),
                 )
                 .await?;
-                if let Some(stored_sessions) = stored_sessions {
-                    let mut known_mtimes = HashMap::<String, u64>::new();
-                    for stored in stored_sessions {
-                        let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
-                            continue;
-                        };
-                        let canonical = uuid.to_string();
-                        known_mtimes
-                            .entry(canonical)
-                            .and_modify(|mtime| *mtime = (*mtime).max(stored.mtime))
-                            .or_insert(stored.mtime);
+                let has_index = stored_sessions.is_some();
+                let mut known_mtimes = HashMap::<String, u64>::new();
+                for stored in stored_sessions.into_iter().flatten() {
+                    let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
+                        continue;
+                    };
+                    known_mtimes
+                        .entry(uuid.to_string())
+                        .and_modify(|mtime| *mtime = (*mtime).max(stored.mtime))
+                        .or_insert(stored.mtime);
+                }
+                let mut fresh_ids = HashSet::new();
+                for summary in summary_entries {
+                    let Ok(uuid) = parse_strict_uuid(&summary.session_id) else {
+                        continue;
+                    };
+                    let canonical = uuid.to_string();
+                    if has_index
+                        && known_mtimes
+                            .get(&canonical)
+                            .is_none_or(|&mtime| summary.mtime < mtime)
+                    {
+                        continue;
                     }
-                    let mut fresh_ids = HashSet::new();
-                    for summary in summary_entries {
-                        let Ok(uuid) = parse_strict_uuid(&summary.session_id) else {
-                            continue;
-                        };
-                        let canonical = uuid.to_string();
-                        let Some(&known_mtime) = known_mtimes.get(&canonical) else {
-                            continue;
-                        };
-                        if summary.mtime < known_mtime {
-                            continue;
-                        }
-                        fresh_ids.insert(canonical.clone());
-                        let extracted = transcript::metadata_from_summary_data(
-                            &summary.data,
-                            &canonical,
-                            summary.mtime,
-                        )?;
-                        if let Some(target) = scope.as_deref()
-                            && let Some(cwd) = extracted.cwd.as_deref()
-                            && !paths_match(cwd, target)
-                        {
-                            continue;
-                        }
-                        if let Some(info) = extracted.info {
-                            slots.push(ListingSlot::Ready(info));
-                        }
+                    let extracted = transcript::metadata_from_summary_data(
+                        &summary.data,
+                        &canonical,
+                        summary.mtime,
+                    )?;
+                    fresh_ids.insert(canonical.clone());
+                    if summary.data["is_sidechain"] == true
+                        || matches!((&scope, &extracted.cwd), (Some(target), Some(cwd)) if !paths_match(cwd, target))
+                    {
+                        continue;
                     }
-                    for (canonical, mtime) in known_mtimes {
-                        if !fresh_ids.contains(&canonical) {
-                            slots.push(ListingSlot::Pending {
-                                key: SessionKey {
-                                    project_key: project_key.clone(),
-                                    session_id: canonical,
-                                    subpath: None,
-                                },
-                                mtime,
-                            });
-                        }
+                    if let Some(info) = extracted.info {
+                        slots.push(ListingSlot::Ready(info));
+                    } else {
+                        // An adapter shared with another SDK may use unfamiliar
+                        // summary fields. Load the main transcript only if this
+                        // entry is needed for the requested page.
+                        slots.push(ListingSlot::pending(&project_key, canonical, summary.mtime));
                     }
-                } else {
-                    for summary in summary_entries {
-                        let Ok(uuid) = parse_strict_uuid(&summary.session_id) else {
-                            continue;
-                        };
-                        let canonical = uuid.to_string();
-                        let extracted = transcript::metadata_from_summary_data(
-                            &summary.data,
-                            &canonical,
-                            summary.mtime,
-                        )?;
-                        if let Some(target) = scope.as_deref()
-                            && let Some(cwd) = extracted.cwd.as_deref()
-                            && !paths_match(cwd, target)
-                        {
-                            continue;
-                        }
-                        if let Some(info) = extracted.info {
-                            slots.push(ListingSlot::Ready(info));
-                        }
+                }
+                for (canonical, mtime) in known_mtimes {
+                    if !fresh_ids.contains(&canonical) {
+                        slots.push(ListingSlot::pending(&project_key, canonical, mtime));
                     }
                 }
             } else {
@@ -447,14 +433,11 @@ impl ExternalSessionManager {
                     let Ok(uuid) = parse_strict_uuid(&stored.session_id) else {
                         continue;
                     };
-                    slots.push(ListingSlot::Pending {
-                        key: SessionKey {
-                            project_key: project_key.clone(),
-                            session_id: uuid.to_string(),
-                            subpath: None,
-                        },
-                        mtime: stored.mtime,
-                    });
+                    slots.push(ListingSlot::pending(
+                        &project_key,
+                        uuid.to_string(),
+                        stored.mtime,
+                    ));
                 }
             }
         }
@@ -673,7 +656,8 @@ impl ExternalSessionManager {
     }
 
     /// Copy a resumable branch under a fresh UUID in the same project. The
-    /// original transcript is never modified, and the cutoff message is included.
+    /// original transcript is never modified. See [`ForkSessionOptions`] for
+    /// cutoffs around compaction.
     pub async fn fork_session(
         &self,
         session_id: &str,
@@ -696,7 +680,7 @@ impl ExternalSessionManager {
             .await?
             .ok_or_else(session_not_found)?;
         let chain =
-            transcript::chain_from_entries(found.entries, cutoff, transcript::ChainMode::Main)?;
+            transcript::chain_from_entries(found.entries, cutoff, transcript::ChainMode::Fork)?;
         let title = options
             .title
             .map(|title| title.trim().to_owned())
@@ -893,7 +877,7 @@ fn validate_stored_project_key(project_key: &str) -> Result<()> {
     }
 }
 
-fn validate_session_key(key: &SessionKey) -> Result<()> {
+pub(super) fn validate_session_key(key: &SessionKey) -> Result<()> {
     if !is_valid_project_key(&key.project_key) {
         return Err(Error::InvalidOption("invalid project key"));
     }

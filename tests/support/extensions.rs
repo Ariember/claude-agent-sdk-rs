@@ -2,6 +2,62 @@ use super::*;
 use claude_agent_sdk::{AgentDefinition, SandboxSettings, SettingSource};
 
 #[tokio::test]
+#[ignore = "requires Claude Code with tool aliases and unattended prompts, uses a loopback model"]
+async fn local_aliases_with_unattended_prompts() -> TestResult {
+    use claude_agent_sdk::PermissionPrompts;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let asked = Arc::new(AtomicBool::new(false));
+    let callback = asked.clone();
+    let options = loopback_cli(dir.path(), &listener)?
+        .tools(Vec::<String>::new())
+        .tool_aliases([("Read", "mcp__demo__double")])
+        .allowed_tools(["mcp__demo__double"])
+        .permission_prompts(PermissionPrompts::None)
+        .can_use_tool(move |_| {
+            callback.store(true, Ordering::SeqCst);
+            async { PermissionDecision::deny("unexpected prompt") }
+        })
+        .model("claude-sonnet-4-6")
+        .max_turns(2);
+    let model = support::serve(listener, 4, |step, body| {
+        if step % 2 == 0 {
+            return Reply::Tool("Read", json!({"n":21}));
+        }
+        let result = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        if step == 1 {
+            assert!(result["content"].to_string().contains("double=42"));
+        } else {
+            assert_eq!(result["is_error"], true);
+            assert!(!result["content"].to_string().contains("double=42"));
+        }
+        Reply::Text("finished")
+    });
+    let verify = async {
+        for server in [demo_server()?, demo_server()?.always_ask_tool("double")?] {
+            let launch = options.clone().sdk_mcp_server(server).build();
+            let mut stream = query("probe", launch).await?;
+            let mut finished = false;
+            while let Some(item) = stream.next().await {
+                if let Message::Result(result) = item? {
+                    finished = !result.is_error && result.result.as_deref() == Some("finished");
+                }
+            }
+            assert!(finished);
+            assert!(!asked.load(Ordering::SeqCst));
+        }
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
 #[ignore = "requires the native Claude CLI, uses a temporary plugin and loopback model"]
 async fn local_agent_settings() -> TestResult {
     let dir = tempfile::tempdir()?;

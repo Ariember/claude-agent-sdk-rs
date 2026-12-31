@@ -21,7 +21,7 @@ use crate::{
     HookRequest, McpPermissionMode, Message, PermissionMode, ReadFileEncoding, ReloadPluginConfig,
     Result, ToolPermissionRequest, UpdateSettingsSource, UserDialogRequest, UserMessage,
     error::deadline,
-    options::Handlers,
+    options::{Handlers, PermissionPrompts},
     sessions::{SessionMirror, SessionMirrorError},
     tasks::{Output, TaskTracker},
     transport::{FrameReader, Transport, Writer},
@@ -351,16 +351,30 @@ async fn run_callback<T>(
 async fn answer(handlers: &Handlers, mut request: Value) -> CallbackResult {
     match request.get("subtype").and_then(Value::as_str) {
         Some("can_use_tool") => {
-            let callback = handlers
-                .permission
-                .as_ref()
-                .ok_or("no permission handler registered")?;
             let permission: ToolPermissionRequest =
                 serde_json::from_value(request).map_err(|_| "invalid can_use_tool request")?;
-            let original = permission.input.clone();
-            run_callback(handlers.timeout, callback(permission))
-                .await?
-                .into_wire(original)
+            let tool_use_id = permission.tool_use_id.clone();
+            let mut reply = if handlers.permission_prompts == Some(PermissionPrompts::None) {
+                // A custom transport or replay can still send a pending approval.
+                crate::PermissionDecision::deny(
+                    "No permission prompts are available in this session",
+                )
+                .with_classification(crate::PermissionDecisionClassification::Config)
+                .into_wire(permission.input)?
+            } else {
+                let callback = handlers
+                    .permission
+                    .as_ref()
+                    .ok_or("no permission handler registered")?;
+                let original = permission.input.clone();
+                run_callback(handlers.timeout, callback(permission))
+                    .await?
+                    .into_wire(original)?
+            };
+            if let Some(id) = tool_use_id {
+                reply["toolUseID"] = Value::String(id);
+            }
+            Ok(reply)
         }
         Some("hook_callback") => {
             let req: HookRequest =
@@ -544,6 +558,7 @@ impl Delivery {
 
 struct Router {
     tasks: TaskTracker,
+    callbacks_active: watch::Sender<bool>,
     session_id: watch::Sender<Option<String>>,
     pending: Arc<Replies>,
     handlers: watch::Receiver<Arc<Handlers>>,
@@ -597,6 +612,9 @@ impl Router {
                                 // redelivered with the same control ID.
                                 if active.get(&id).is_some_and(|(job, _)| job.id() == job_id) {
                                     active.remove(&id);
+                                    if active.is_empty() {
+                                        self.callbacks_active.send_replace(false);
+                                    }
                                 }
                                 result?;
                             }
@@ -614,6 +632,9 @@ impl Router {
                 Some("control_cancel_request") => {
                     if let Some((job, _)) = active.remove(request_id(&frame)?) {
                         job.abort();
+                        if active.is_empty() {
+                            self.callbacks_active.send_replace(false);
+                        }
                     }
                 }
                 Some("control_request") => {
@@ -647,6 +668,9 @@ impl Router {
                     let writer = writer.clone();
                     let timeout = self.timeout;
                     let key = id.clone();
+                    if active.is_empty() {
+                        self.callbacks_active.send_replace(true);
+                    }
                     let task = jobs.spawn(async move {
                         let decision = AssertUnwindSafe(answer(&handlers, request))
                             .catch_unwind()
@@ -694,6 +718,7 @@ impl Router {
 
 pub(crate) struct Control {
     pub tasks: watch::Receiver<Vec<crate::BackgroundTask>>,
+    pub callbacks_active: watch::Receiver<bool>,
     verbatim_prompts: bool,
     _mcp_file: Option<tempfile::NamedTempFile>,
     pub transport: Transport,
@@ -734,9 +759,11 @@ impl Control {
         }
         let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
         let (tracker, tasks) = TaskTracker::new();
+        let (callback_tx, callbacks_active) = watch::channel(false);
         let (session_tx, session_id) = watch::channel(None);
         let router = Router {
             tasks: tracker,
+            callbacks_active: callback_tx,
             session_id: session_tx,
             mirror,
             pending: pending.clone(),
@@ -752,6 +779,7 @@ impl Control {
         let transport = Transport::spawn(&options, |frames, writer| router.run(frames, writer))?;
         let control = Self {
             tasks,
+            callbacks_active,
             verbatim_prompts: options.verbatim_prompts,
             _mcp_file: mcp_file,
             transport,

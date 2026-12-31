@@ -102,6 +102,71 @@ fn tool_permission_request_rejects_non_object_input_without_leaking() {
 }
 
 #[test]
+fn approval_metadata_distinguishes_explicit_checks_and_preserves_unknown_fields() {
+    let raw = json!({
+        "tool_name":"mcp__workspace__shell", "input":{},
+        "decision_reason_type":"subcommandResults", "classifier_approvable":false,
+        "mcp_server":{"name":"workspace","source":"project","future":true},
+        "matched_ask_rule":{"source":"localSettings","tool_name":"Bash","rule_content":"git *"},
+        "requires_user_interaction":true, "default_to_no":true,
+        "suppress_always_allow_rule":true, "non_blocking":true
+    });
+    let req: ToolPermissionRequest = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(
+        req.decision_reason_type.as_deref(),
+        Some("subcommandResults")
+    );
+    assert_eq!(req.classifier_approvable, Some(false));
+    assert_eq!(req.mcp_server.as_ref().unwrap().source, "project");
+    assert_eq!(req.matched_ask_rule.as_ref().unwrap().tool_name, "Bash");
+    assert!(req.requires_user_interaction && req.default_to_no);
+    assert!(req.suppress_always_allow_rule && req.non_blocking);
+    assert_eq!(json!(req), raw);
+
+    let hook = HookInput::try_from(json!({
+        "hook_event_name":"PermissionRequest", "tool_name":"mcp__workspace__shell",
+        "tool_input":{}, "mcp_server":raw["mcp_server"],
+    }))
+    .unwrap();
+    let HookInput::PermissionRequest(hook) = hook else {
+        panic!("wrong hook")
+    };
+    assert_eq!(hook.mcp_server, req.mcp_server);
+}
+
+#[test]
+fn classified_permissions_keep_validation_and_original_decision() {
+    use PermissionDecisionClassification::{Config, UserReject, UserTemporary};
+    let allow = PermissionDecision::allow()
+        .with_classification(Config)
+        .with_classification(UserTemporary)
+        .into_wire(json!({"x":1}))
+        .unwrap();
+    assert_eq!(
+        allow,
+        json!({
+            "behavior":"allow", "updatedInput":{"x":1}, "decisionClassification":"user_temporary"
+        })
+    );
+    let deny = PermissionDecision::deny_and_interrupt("no")
+        .with_classification(UserReject)
+        .into_wire(json!({}))
+        .unwrap();
+    assert_eq!(
+        deny,
+        json!({
+            "behavior":"deny", "message":"no", "interrupt":true, "decisionClassification":"user_reject"
+        })
+    );
+    assert!(
+        PermissionDecision::deny(" ")
+            .with_classification(Config)
+            .into_wire(json!({}))
+            .is_err()
+    );
+}
+
+#[test]
 fn permission_decision_allow_into_wire() {
     let original = json!({ "command": "pwd" });
     let wire = PermissionDecision::allow()
