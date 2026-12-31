@@ -1,0 +1,14 @@
+[package]
+name = "mock-claude"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+claude-agent-sdk = { package = "claude-agent-sdk-rs", path = "../.." }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
