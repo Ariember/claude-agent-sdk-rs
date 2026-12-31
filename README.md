@@ -12,6 +12,7 @@
 [dependencies]
 claude-agent-sdk = { package = "claude-agent-sdk-rs", path = "../claude agent sdk rs" }
 futures-util = "0.3"
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -110,6 +111,133 @@ let options = ClaudeOptions::builder()
 - `hook(event, matcher, callback)` 可以多次注册。CLI 负责匹配。回调返回 `HookOutput`，支持阻断、补充上下文及修改输入。CLI 取消反向请求时，SDK 丢弃对应 future，已发生的外部副作用无法回滚。
 - `mcp_server(name, callback)` 为进程内 SDK MCP 服务路由原始 JSON-RPC 消息。回调返回 `Ok(Some(reply))`，通知可以返回 `Ok(None)`。服务负责实现初始化、工具发现和执行等 MCP 方法。
 
+## 进程内工具与结构化输出
+
+用 `McpServer::tool` 注册异步函数，再用 `sdk_mcp_server` 加入会话。SDK 负责协商 MCP 版本、列举工具、校验参数并分发调用。下面只开放一个 Rust 工具和 CLI 的结构化输出工具。
+
+```rust,no_run
+use claude_agent_sdk::{ClaudeOptions, Effort, McpServer, McpToolResult, Message,
+    ThinkingConfig, ThinkingDisplay, query};
+use futures_util::StreamExt;
+use serde_json::json;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = McpServer::new("demo", "1.0")?.tool(
+        "length", "统计 Unicode 字符数",
+        json!({
+            "type": "object", "properties": {"text": {"type": "string"}},
+            "required": ["text"], "additionalProperties": false
+        }),
+        |args| async move {
+            let text = args["text"].as_str().ok_or(
+                claude_agent_sdk::Error::InvalidOption("missing text")
+            )?;
+            Ok(McpToolResult::text(text.chars().count().to_string()))
+        },
+    )?;
+    let options = ClaudeOptions::builder()
+        .strict_mcp_config(true)
+        .tools(Vec::<String>::new())
+        .sdk_mcp_server(server)
+        .allowed_tools(["mcp__demo__length", "StructuredOutput"])
+        .json_schema(json!({
+            "type": "object", "properties": {"count": {"type": "integer"}},
+            "required": ["count"], "additionalProperties": false
+        }))
+        .max_budget_usd(0.25)
+        .thinking(ThinkingConfig::Adaptive)
+        .thinking_display(ThinkingDisplay::Summarized)
+        .effort(Effort::Low)
+        .max_turns(4)
+        .build();
+    let mut stream = query("用 length 统计「蓝鲸」的字符数。", options).await?;
+    while let Some(item) = stream.next().await {
+        if let Message::Result(turn) = item? {
+            if turn.is_error {
+                return Err("结构化查询失败".into());
+            }
+            let output = turn.structured_output.ok_or("未收到结构化结果")?;
+            println!("{}", output["count"].as_u64().ok_or("计数格式错误")?);
+        }
+    }
+    Ok(())
+}
+```
+
+- 两种 Schema 的根都要声明 `"type": "object"`，支持文档内的 `$ref`，不读取外部文件或 URL。注册时检查工具名、重名和输入 Schema。输出 Schema 在启动前检查，再通过 `--json-schema` 交给 CLI 执行。调用方仍应检查 `is_error` 和 `structured_output`。
+- 工具参数不符合 Schema 时不会执行回调。模型可见的业务错误用 `Ok(McpToolResult::error(...))`，回调的 `Err` 会转换为不含内部详情的 JSON-RPC 错误。文本和图片可用 `with_content` 组合。
+- `max_budget_usd` 传入正的有限金额。CLI 按估算费用检查预算，单次请求可能超出剩余额度。超过上限时检查 `error_max_budget_usd`，并继续读取进程退出状态。
+- `thinking` 还支持 `ThinkingConfig::Enabled { budget_tokens: 2048 }` 和 `Disabled`。推理强度可选 `Low`、`Medium`、`High`、`XHigh` 或 `Max`。具体支持范围由 CLI 和所选模型决定。
+
+## 本地会话记录与分支
+
+`SessionStore` 同步读写本机 JSONL，无需启动 CLI 或请求模型。在异步服务中，批量操作可交给 `tokio::task::spawn_blocking`。`discover()` 按 `CLAUDE_CONFIG_DIR`、用户目录下的 `.claude` 查找配置根目录。若仅给子进程设置了配置目录，请用 `SessionStore::new(config_dir)` 指向同一个目录。
+
+```rust,no_run
+use claude_agent_sdk::{ClaudeOptions, ForkSessionOptions, SessionQuery, SessionStore};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = SessionStore::discover()?;
+    let cwd = std::env::current_dir()?;
+    let scope = SessionQuery::default().directory(&cwd);
+    let sessions = store.list_sessions(scope.clone().limit(10).offset(0))?;
+    let latest = sessions.first().ok_or("没有本地会话")?;
+    let messages = store.get_session_messages(&latest.session_id, scope)?;
+    let last = messages.last().ok_or("没有可见消息")?;
+    let branch = store.fork_session(&latest.session_id, ForkSessionOptions::default()
+        .directory(&cwd).up_to_message_id(&last.uuid).title("实验分支"))?;
+    let options = ClaudeOptions::builder().cwd(cwd).resume(branch.session_id).build();
+    // 将 options 传给 ClaudeClient::connect 或 query。
+    Ok(())
+}
+```
+
+- 列表按最近修改时间倒序排列，`get_session_info(id, Some(&cwd))` 读取单条元数据。历史按当前分支的时间顺序返回，可用 `SessionMessage::text()` 读取文本或通过 `message` 读取完整内容。两种查询都先过滤再分页。
+- 本地分支包含指定的截止消息，生成新的会话与消息 UUID。也可以在下次启动时使用 `.resume(id).fork_session(true)` 或 `.continue_conversation(true).fork_session(true)`。用 `.session_id(uuid)` 给新会话或新分支指定 UUID。
+- 先关闭写入该记录的客户端。`delete_session(id, Some(&cwd))` 永久删除主记录。如需同时清除同名目录中的子代理记录和工具输出，改用 `delete_session_with_subagents`。两者都保留文件备份。跨项目查找遇到重复 UUID 会拒绝操作。使用 `.no_session_persistence(true)` 时不应依赖后续恢复。
+
+## 文件检查点
+
+启动时调用 `.enable_file_checkpointing(true)`，SDK 会为 CLI 开启检查点并请求回放用户消息。从 `Message::User` 取 `checkpoint_id()`，保存要回退到的那条提示词的 UUID。工具结果和子代理消息不会被当作检查点。读完本轮后，用保持连接的客户端预览并按需执行恢复。
+
+```rust,no_run
+use claude_agent_sdk::ClaudeClient;
+
+async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let preview = client.preview_rewind_files(checkpoint).await?;
+    if !preview.can_rewind {
+        return Err("此检查点不可恢复".into());
+    } else if confirmed {
+        client.rewind_files(checkpoint).await?;
+    } else {
+        println!("预计新增 {:?} 行，删除 {:?} 行", preview.insertions, preview.deletions);
+    }
+    Ok(())
+}
+```
+
+关闭进程后仍需回滚时，保存 `result.session_id` 和检查点 UUID。用原工作目录、配置目录和 `.resume(session_id).enable_file_checkpointing(true)` 重新连接，即可用原检查点预览和恢复。
+
+恢复会覆盖被跟踪文件的后续修改，保留对话历史。仅依赖 CLI 支持的编辑工具所记录的变更，Shell 命令和外部写入不保证可恢复。详见[文件检查点说明](https://code.claude.com/docs/en/agent-sdk/file-checkpointing)。
+
+## 运行时控制
+
+以下异步方法可在读取消息期间通过 `ClaudeClient` 的克隆调用。
+
+| 方法 | 用途 |
+| --- | --- |
+| `get_mcp_status()` | 查询服务名、连接状态、错误和扩展字段。 |
+| `set_mcp_servers(servers)` | 用 `BTreeMap<String, McpServerConfig>` 替换动态服务集合，检查返回的 `added`、`removed` 和逐项 `errors`。 |
+| `toggle_mcp_server(name, enabled)`、`reconnect_mcp_server(name)` | 启停或重连服务。实测 CLI `2.1.358` 支持 stdio 重连，直接重连进程内 SDK 服务会被拒绝，可先禁用再启用。 |
+| `stop_task(id)` | 传入 `SystemMessage::task_id()` 返回的后台任务 ID。请求确认后，继续读取任务状态通知。 |
+| `get_context_usage()` | 获取 CLI 给出的上下文用量明细。 |
+| `set_max_thinking_tokens(limit)` | 在支持的模型上更新后续轮次的推理预算，`Some(0)` 关闭推理，`None` 恢复启动配置。 |
+
+动态配置支持 `Stdio`、`Http`、`Sse` 和 `Sdk(server)`。保留已有进程内服务时，按原名称传入 `ExistingSdk`。替换同名回调前请先移除旧服务。只加载可信配置，避免记录服务参数、请求头和状态中的私有数据。
+
 ## 启动与错误处理
 
 | 配置 | 语义 |
@@ -132,8 +260,9 @@ Windows 批处理启动器会再次解释参数，SDK 拒绝含引号、换行�
 ## 协议与模块
 
 - `src/transport.rs` 使用 `tokio::process` 和三个独立管道任务。基础参数为 `--print --input-format stream-json --output-format stream-json --verbose`，注册审批回调时追加 `--permission-prompt-tool stdio`。本机 CLI 的帮助未单列该参数，已用真实握手验证。
-- `src/control.rs` 发送 `initialize`、`interrupt`、`set_model` 和 `set_permission_mode`，使用 `request_id` 关联乱序返回。反向请求并发调度，支持 `control_cancel_request`。
+- `src/control.rs` 和 `src/runtime.rs` 负责控制请求，使用 `request_id` 关联乱序返回。反向请求并发调度，支持 `control_cancel_request`。
 - `src/message.rs` 和 `src/callbacks.rs` 定义消息、内容块和回调类型。未知消息或块保留为 `Unknown(Value)`，扩展字段保存在 `extra` 中。已知帧缺失必需字段会报错。
+- `src/mcp.rs` 实现[工具服务](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)与分发。`src/sessions.rs` 和 `src/sessions/transcript.rs` 负责本地会话定位及历史重建。
 - `src/client.rs`、`src/options.rs` 和 `src/error.rs` 提供公开 API、配置和错误类型。
 
 字段以 [Claude Code CLI 参考](https://code.claude.com/docs/en/cli-reference)、[Python SDK 控制协议实现](https://github.com/anthropics/claude-agent-sdk-python/blob/main/src/claude_agent_sdk/_internal/query.py)、[TypeScript SDK 权限说明](https://code.claude.com/docs/en/agent-sdk/typescript)、[流式输出](https://code.claude.com/docs/en/agent-sdk/streaming-output) 和 [Hooks 参考](https://code.claude.com/docs/en/hooks) 为依据。控制帧属于 CLI 与 SDK 间的实现协议，升级后建议重跑本机联调。
@@ -143,21 +272,21 @@ Windows 批处理启动器会再次解释参数，SDK 拒绝含引号、换行�
 在项目根目录执行以下命令。工作区内的 `tests/offline` 是独立的 Rust Mock CLI 包，与库分开构建。默认测试只启动 Mock，不请求模型。首次下载依赖后可使用 `cargo test --offline`。
 
 ```sh
-cargo test
-cargo clippy --all-targets
-cargo fmt --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
 ```
 
-已安装本机 CLI 时，可以只运行两个无需真实账号的联调测试。第一个检查握手和动态控制，第二个用本机回环地址上的 Rust 服务模拟 [Messages 流](https://platform.claude.com/docs/en/build-with-claude/streaming)，由真实 CLI 执行临时目录中的工具调用。
+安装原生 CLI 后，可在隔离的临时目录运行无需账号的联调。测试用回环地址上的 Rust 服务模拟 [Messages 流](https://platform.claude.com/docs/en/build-with-claude/streaming)，由真实 CLI 调用工具、恢复会话、回滚文件并触发预算限制。后台任务测试需要 Bash，会启动并停止短暂的 `sleep` 进程。工作区还会启动本地 stdio 测试服务核对重连。
 
 ```sh
-cargo test --test real_cli -- --ignored --skip live_query
+cargo test --workspace --locked -- --ignored --skip live_query
 ```
 
-以下命令会使用已配置的模型服务，可能产生费用。
+以下命令会使用已配置的模型服务，可能产生费用。`live_query` 默认使用 CLI 的模型，可通过环境变量 `CLAUDE_SDK_TEST_MODEL` 指定可用模型。它禁用工具和会话持久化，限制为一轮并设置 0.25 美元估算预算，检查流式增量、助手消息、最终结果及输出用量。
 
 ```sh
-cargo test --test real_cli live_query -- --ignored --exact
+cargo test --test real_cli live_query -- --ignored --exact --nocapture
 cargo run --example query -- "介绍一下 Rust 的 Stream"
 cargo run --example multi_turn
 cargo run --example permissions

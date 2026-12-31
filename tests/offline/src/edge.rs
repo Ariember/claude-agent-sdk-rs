@@ -59,6 +59,8 @@ pub fn run() -> bool {
     );
 
     match scenario.as_str() {
+        "runtime" => super::runtime::controls(&mut input, &mut output),
+        "dynamic" => super::runtime::dynamic(&mut input, &mut output),
         "graceful" | "stubborn" | "no-hooks" => {
             while read_frame(&mut input).is_some() {}
             if scenario == "stubborn" {

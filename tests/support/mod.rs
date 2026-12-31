@@ -1,7 +1,7 @@
-//! A two-response Messages endpoint for the opt-in installed-CLI test.
+//! A scripted Messages endpoint for the opt-in installed-CLI tests.
 //! Only the model is simulated. The CLI itself reads and writes SDK frames.
 
-use std::{io, path::Path};
+use std::io;
 
 use serde_json::{Value, json};
 use tokio::{
@@ -9,25 +9,28 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-fn events(model: &str, file: Option<&Path>) -> String {
-    let (id, block, delta, stop) = match file {
-        Some(file) => (
-            "msg_test_read",
-            json!({"type":"tool_use","id":"toolu_test_read","name":"Read","input":{}}),
-            json!({"type":"input_json_delta","partial_json":json!({"file_path":file}).to_string()}),
+pub enum Reply {
+    Tool(&'static str, Value),
+    Text(&'static str),
+}
+
+fn events(model: &str, step: usize, reply: Reply) -> String {
+    let (block, delta, stop) = match reply {
+        Reply::Tool(name, input) => (
+            json!({"type":"tool_use","id":format!("toolu_test_{step}"),"name":name,"input":{}}),
+            json!({"type":"input_json_delta","partial_json":input.to_string()}),
             "tool_use",
         ),
-        None => (
-            "msg_test_answer",
+        Reply::Text(text) => (
             json!({"type":"text","text":""}),
-            json!({"type":"text_delta","text":"loopback-ok"}),
+            json!({"type":"text_delta","text":text}),
             "end_turn",
         ),
     };
     let mut stream = String::new();
     for item in [
         json!({"type":"message_start","message":{
-            "type":"message","id":id,"role":"assistant","model":model,"content":[],
+            "type":"message","id":format!("msg_test_{step}"),"role":"assistant","model":model,"content":[],
             "stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":20,"output_tokens":1}
         }}),
         json!({"type":"content_block_start","index":0,"content_block":block}),
@@ -80,9 +83,13 @@ async fn request(socket: &mut TcpStream) -> io::Result<Option<Value>> {
     Ok(Some(serde_json::from_slice(&body)?))
 }
 
-pub async fn serve(listener: TcpListener, file: &Path) -> super::TestResult {
+pub async fn serve(
+    listener: TcpListener,
+    steps: usize,
+    mut respond: impl FnMut(usize, &Value) -> Reply,
+) -> super::TestResult {
     let mut calls = 0;
-    while calls < 2 {
+    while calls < steps {
         let (mut socket, _) = listener.accept().await?;
         let Some(body) = request(&mut socket).await? else {
             socket
@@ -96,16 +103,8 @@ pub async fn serve(listener: TcpListener, file: &Path) -> super::TestResult {
             body["stream"] == true,
             "expected a streaming Messages request"
         );
-        if calls == 1 {
-            let messages = body["messages"].to_string();
-            assert!(
-                messages.contains("sdk-rewritten-content"),
-                "Read must use the approved input"
-            );
-            assert!(!messages.contains("sdk-original-content"));
-        }
         let model = body["model"].as_str().ok_or("missing model")?;
-        let data = events(model, (calls == 0).then_some(file));
+        let data = events(model, calls, respond(calls, &body));
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
             data.len()

@@ -1,0 +1,283 @@
+use super::*;
+
+#[test]
+fn hooks_cannot_silently_disappear_in_bare_mode() {
+    let hooks = ClaudeOptions::builder()
+        .env_clear()
+        .hook(HookEvent::PreToolUse, None, |_| async {
+            HookOutput::deny("blocked")
+        });
+    assert!(matches!(
+        hooks.clone().bare(true).build().validate(),
+        Err(Error::InvalidOption(_))
+    ));
+    let simple = hooks.env("CLAUDE_CODE_SIMPLE", "1");
+    assert!(matches!(
+        simple.clone().build().validate(),
+        Err(Error::InvalidOption(_))
+    ));
+    assert!(
+        simple
+            .env_remove("CLAUDE_CODE_SIMPLE")
+            .build()
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        ClaudeOptions::builder()
+            .bare(true)
+            .build()
+            .validate()
+            .is_ok()
+    );
+}
+
+#[test]
+fn options_are_separate_from_the_user_message() {
+    let options = ClaudeOptions::builder()
+        .model("sonnet")
+        .system_prompt("--dangerously-skip-permissions")
+        .tools(Vec::<String>::new())
+        .permission_mode(PermissionMode::Plan)
+        .can_use_tool(|_| async { PermissionDecision::allow() })
+        .build();
+    let args = options.args();
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--permission-prompt-tool", "stdio"])
+    );
+    assert!(args.contains(&"--permission-mode=plan".into()));
+    assert!(args.contains(&"--tools=".into()));
+    assert!(args.contains(&"--system-prompt=--dangerously-skip-permissions".into()));
+    assert!(!args.contains(&"--dangerously-skip-permissions".into()));
+    assert!(
+        !ClaudeOptions::default()
+            .args()
+            .iter()
+            .any(|s| s == "--permission-prompt-tool")
+    );
+}
+
+fn checked(builder: ClaudeOptionsBuilder) -> ClaudeOptions {
+    let options = builder.build();
+    options.validate().unwrap();
+    options
+}
+
+fn invalid(builder: ClaudeOptionsBuilder) {
+    let err = builder.build().validate().unwrap_err();
+    assert!(matches!(err, Error::InvalidOption(_)));
+    assert!(!format!("{err:?} {err}").contains("secret"));
+}
+
+#[test]
+fn default_options_omit_optional_flags_and_checkpoint_env() {
+    for options in [ClaudeOptions::default(), ClaudeOptions::builder().build()] {
+        options.validate().unwrap();
+        assert_eq!(
+            options.args(),
+            [
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ]
+        );
+        assert!(options.env_override(FILE_CHECKPOINTING_ENV).is_none());
+    }
+}
+
+#[test]
+fn max_budget_usd_requires_a_positive_finite_amount() {
+    for amount in [0.0, -0.0, -1.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        invalid(ClaudeOptions::builder().max_budget_usd(amount));
+    }
+    let opts = checked(ClaudeOptions::builder().max_budget_usd(1.5));
+    assert!(opts.args().contains(&"--max-budget-usd=1.5".into()));
+}
+
+#[test]
+fn effort_levels_map_to_cli_and_serde_values() {
+    for (effort, expected) in [
+        (Effort::Low, "low"),
+        (Effort::Medium, "medium"),
+        (Effort::High, "high"),
+        (Effort::XHigh, "xhigh"),
+        (Effort::Max, "max"),
+    ] {
+        assert_eq!(effort.as_str(), expected);
+        assert_eq!(json!(effort), expected);
+        assert_eq!(
+            serde_json::from_value::<Effort>(json!(expected)).unwrap(),
+            effort
+        );
+        let options = checked(ClaudeOptions::builder().effort(effort));
+        assert!(options.args().contains(&format!("--effort={expected}")));
+    }
+}
+
+#[test]
+fn thinking_flags_are_mutually_exclusive() {
+    for (config, json, flag) in [
+        (
+            ThinkingConfig::Adaptive,
+            json!({"type":"adaptive"}),
+            "--thinking=adaptive",
+        ),
+        (
+            ThinkingConfig::Enabled {
+                budget_tokens: 2048,
+            },
+            json!({"type":"enabled","budget_tokens":2048}),
+            "--max-thinking-tokens=2048",
+        ),
+        (
+            ThinkingConfig::Disabled,
+            json!({"type":"disabled"}),
+            "--thinking=disabled",
+        ),
+    ] {
+        assert_eq!(json!(config), json);
+        assert_eq!(
+            serde_json::from_value::<ThinkingConfig>(json).unwrap(),
+            config
+        );
+        let args = checked(ClaudeOptions::builder().thinking(config)).args();
+        let flags: Vec<_> = args
+            .iter()
+            .filter(|arg| arg.contains("thinking"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(flags, [flag]);
+    }
+    invalid(ClaudeOptions::builder().thinking(ThinkingConfig::Enabled { budget_tokens: 0 }));
+    for (display, value) in [
+        (ThinkingDisplay::Omitted, "omitted"),
+        (ThinkingDisplay::Summarized, "summarized"),
+    ] {
+        let opts = ClaudeOptions::builder().thinking_display(display);
+        invalid(opts.clone().thinking(ThinkingConfig::Disabled));
+        assert!(
+            checked(opts.thinking(ThinkingConfig::Adaptive))
+                .args()
+                .contains(&format!("--thinking-display={value}"))
+        );
+    }
+}
+
+#[test]
+fn json_schema_validates_offline_and_attaches_flag_value() {
+    let schema = json!({"type":"object","$defs":{"count":{"type":"integer","minimum":1}},
+        "properties":{"n":{"$ref":"#/$defs/count"}},"required":["n"]});
+    let args = checked(ClaudeOptions::builder().json_schema(schema.clone())).args();
+    assert!(args.contains(&format!("--json-schema={schema}")));
+    assert!(!args.iter().any(|a| a == "--json-schema"));
+    for bad in [
+        json!(true),
+        json!([]),
+        json!({"type":"string"}),
+        json!({"type":"object","$ref":"file:///secret-schema.json"}),
+        json!({"type":"object","$ref":"https://example.invalid/secret.json"}),
+        json!({"type":"object","required":"not-an-array"}),
+    ] {
+        invalid(ClaudeOptions::builder().json_schema(bad));
+    }
+}
+
+#[test]
+fn session_identity_must_be_unambiguous() {
+    let id = "deddbaa2-8ea5-48e5-8e20-8dea376112d0";
+    let base = ClaudeOptions::builder();
+    let resume = base.clone().resume("--session-flag-like");
+    let cont = base.clone().continue_conversation(true);
+    let fork = base.clone().fork_session(true);
+    invalid(base.clone().session_id("../invalid"));
+    invalid(fork.clone());
+    invalid(cont.clone().resume("id"));
+    invalid(cont.clone().resume("id").fork_session(true));
+    invalid(cont.clone().session_id(id));
+    invalid(resume.clone().session_id(id));
+    assert!(
+        !checked(fork.fork_session(false))
+            .args()
+            .contains(&"--fork-session".into())
+    );
+    let continued = checked(cont.clone()).args();
+    assert!(continued.contains(&"--continue".into()));
+    assert!(!continued.contains(&"--fork-session".into()));
+    assert!(
+        checked(base.session_id(id))
+            .args()
+            .contains(&format!("--session-id={id}"))
+    );
+    for (source, expected) in [
+        (resume, "--resume=--session-flag-like"),
+        (cont, "--continue"),
+    ] {
+        let args = checked(source.fork_session(true).session_id(id)).args();
+        assert!(args.contains(&expected.into()));
+        assert!(!args.contains(&"--session-flag-like".into()));
+        assert!(args.contains(&"--fork-session".into()));
+        assert!(args.contains(&format!("--session-id={id}")));
+    }
+}
+
+#[test]
+fn file_checkpointing_survives_env_clear_and_always_replays_prompts() {
+    let base = ClaudeOptions::builder();
+    let checkpoint = base.clone().enable_file_checkpointing(true);
+    let replayed = |opts: &ClaudeOptions| opts.args().contains(&"--replay-user-messages".into());
+    let env = |opts: &ClaudeOptions| opts.env_override(FILE_CHECKPOINTING_ENV).cloned();
+    let key = FILE_CHECKPOINTING_ENV;
+    for cleared in [
+        checkpoint.clone().env_clear(),
+        base.clone().env_clear().enable_file_checkpointing(true),
+        checkpoint.clone().env(key, "0").env_clear(),
+    ] {
+        let opts = checked(cleared);
+        assert!(!opts.inherit_env);
+        assert!(replayed(&opts));
+        assert_eq!(env(&opts), Some(Some("1".into())));
+    }
+    assert_eq!(env(&checked(checkpoint.clone())), Some(Some("1".into())));
+    assert!(replayed(&checked(
+        checkpoint.clone().replay_user_messages(false)
+    )));
+    for truthy in ["1", "true", "TRUE"] {
+        let opts = checked(checkpoint.clone().env(key, truthy));
+        assert_eq!(env(&opts), Some(Some(truthy.into())));
+    }
+    for conflicting in [
+        checkpoint.clone().env(key, "0"),
+        checkpoint.clone().env(key, ""),
+        base.clone()
+            .env(key, "false")
+            .enable_file_checkpointing(true),
+        checkpoint.clone().env_remove(key),
+        base.clone().env_remove(key).enable_file_checkpointing(true),
+    ] {
+        invalid(conflicting);
+    }
+    #[cfg(windows)]
+    invalid(checkpoint.clone().env(key.to_ascii_lowercase(), "0"));
+    let off = checkpoint.enable_file_checkpointing(false);
+    let opts = checked(off.clone());
+    assert!(!replayed(&opts));
+    assert!(env(&opts).is_none());
+    assert_eq!(
+        env(&checked(
+            base.clone()
+                .env(key, "0")
+                .enable_file_checkpointing(true)
+                .enable_file_checkpointing(false)
+        )),
+        Some(Some("0".into()))
+    );
+    for builder in [base, off] {
+        let opts = checked(builder.replay_user_messages(true));
+        assert!(replayed(&opts));
+        assert!(env(&opts).is_none());
+    }
+}

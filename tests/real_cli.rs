@@ -2,13 +2,17 @@
 
 mod support;
 
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use claude_agent_sdk::{
-    ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, HookEvent, HookOutput, Message,
-    PermissionDecision, PermissionMode, query,
+    ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, Effort, Error, ForkSessionOptions,
+    HookEvent, HookOutput, McpServer, McpServerConfig, McpToolResult, Message, PermissionDecision,
+    PermissionMode, SessionQuery, SessionStore, ThinkingConfig, ThinkingDisplay, query,
 };
 use futures_util::StreamExt;
+use serde_json::json;
+use support::Reply;
+use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -36,12 +40,24 @@ fn isolated_cli(root: &Path) -> ClaudeOptionsBuilder {
         "TMP",
         "TMPDIR",
         "LANG",
+        "CLAUDE_CODE_GIT_BASH_PATH",
     ] {
         if let Some(value) = std::env::var_os(key) {
             options = options.env(key, value);
         }
     }
     options
+}
+
+fn loopback_cli(root: &Path, listener: &TcpListener) -> std::io::Result<ClaudeOptionsBuilder> {
+    Ok(isolated_cli(root)
+        .env(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr()?),
+        )
+        .env("ANTHROPIC_API_KEY", "loopback-placeholder")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("ENABLE_TOOL_SEARCH", "false"))
 }
 
 #[tokio::test]
@@ -63,6 +79,74 @@ async fn handshake_and_controls() -> TestResult {
     assert_eq!(mode, Some(PermissionMode::Plan));
     tokio::try_join!(client.set_model("sonnet"), client.interrupt())?;
     client.reset_model().await?;
+    assert!(client.get_mcp_status().await?.is_empty());
+    client.set_max_thinking_tokens(Some(2048)).await?;
+    client.set_max_thinking_tokens(None).await?;
+    assert!(client.get_context_usage().await?["categories"].is_array());
+    client.stop_task("no-such-task").await?;
+    assert!(!client.preview_rewind_files("missing").await?.can_rewind);
+    assert!(matches!(
+        client.rewind_files("missing").await,
+        Err(Error::ControlRejected {
+            operation: "rewind_files",
+            ..
+        })
+    ));
+    client.close().await?;
+    Ok(())
+}
+
+fn demo_server() -> claude_agent_sdk::Result<McpServer> {
+    McpServer::new("demo", "1.0")?.tool(
+        "double",
+        "Double an integer",
+        json!({"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":99}},
+            "required":["n"],"additionalProperties":false}),
+        |args| async move {
+            Ok(McpToolResult::text(format!(
+                "double={}",
+                args["n"].as_u64().unwrap() * 2
+            )))
+        },
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires the installed Claude Code CLI, sends no user prompt"]
+async fn dynamic_servers() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let client = ClaudeClient::connect(isolated_cli(dir.path()).build()).await?;
+    let changes = client
+        .set_mcp_servers(BTreeMap::from([(
+            "demo".into(),
+            McpServerConfig::Sdk(demo_server()?),
+        )]))
+        .await?;
+    assert!(changes.errors.is_empty());
+    assert_eq!(changes.added, ["demo"]);
+    client.toggle_mcp_server("demo", false).await?;
+    assert_eq!(client.get_mcp_status().await?[0].status, "disabled");
+    client.toggle_mcp_server("demo", true).await?;
+    // 2.1.358 rejects direct reconnect for in-process servers. The same
+    // operation on stdio is covered by the installed-CLI transport test.
+    if let Err(err) = client.reconnect_mcp_server("demo").await {
+        match err {
+            Error::ControlRejected {
+                operation: "mcp_reconnect",
+                detail,
+            } if detail.message() == "SDK servers should be handled in print.ts" => {}
+            other => return Err(other.into()),
+        }
+    }
+    let servers = client.get_mcp_status().await?;
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].name, "demo");
+    assert_eq!(servers[0].status, "connected");
+    assert_eq!(servers[0].extra["tools"][0]["name"], "double");
+    let changes = client.set_mcp_servers(BTreeMap::new()).await?;
+    assert!(changes.errors.is_empty());
+    assert_eq!(changes.removed, ["demo"]);
+    assert!(client.get_mcp_status().await?.is_empty());
     client.close().await?;
     Ok(())
 }
@@ -70,7 +154,7 @@ async fn handshake_and_controls() -> TestResult {
 #[tokio::test]
 #[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
 async fn local_stream_and_approval() -> TestResult {
-    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio::sync::mpsc;
 
     let dir = tempfile::tempdir()?;
     let original = dir.path().join("original.txt");
@@ -81,13 +165,7 @@ async fn local_stream_and_approval() -> TestResult {
     let (post, mut trace) = mpsc::unbounded_channel();
     let pre = post.clone();
     let approve = post.clone();
-    let options = isolated_cli(dir.path())
-        .env(
-            "ANTHROPIC_BASE_URL",
-            format!("http://{}", listener.local_addr()?),
-        )
-        .env("ANTHROPIC_API_KEY", "loopback-placeholder")
-        .env("NO_PROXY", "127.0.0.1")
+    let options = loopback_cli(dir.path(), &listener)?
         .tools(["Read"])
         .max_turns(3)
         .hook(HookEvent::PreToolUse, Some("Read"), move |req| {
@@ -148,39 +226,458 @@ async fn local_stream_and_approval() -> TestResult {
         assert_eq!(events, ["pre", "approve", "post"]);
         Ok::<_, Box<dyn std::error::Error>>(())
     };
-    tokio::time::timeout(Duration::from_secs(35), async {
-        tokio::try_join!(support::serve(listener, &original), verify)
+    let model = support::serve(listener, 2, |step, body| {
+        if step == 0 {
+            return Reply::Tool("Read", json!({"file_path":original}));
+        }
+        let messages = body["messages"].to_string();
+        assert!(
+            messages.contains("sdk-rewritten-content"),
+            "Read must use the approved input"
+        );
+        assert!(!messages.contains("sdk-original-content"));
+        Reply::Text("loopback-ok")
+    });
+    run_fixture(model, verify).await
+}
+
+async fn run_fixture(
+    model: impl Future<Output = TestResult>,
+    verify: impl Future<Output = TestResult>,
+) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::try_join!(model, verify)
     })
     .await??;
     Ok(())
 }
 
 #[tokio::test]
+#[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
+async fn local_mcp_and_structured_output() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let schema = json!({"type":"object","properties":{"answer":{"type":"integer"}},
+        "required":["answer"],"additionalProperties":false});
+    let options = loopback_cli(dir.path(), &listener)?
+        .sdk_mcp_server(demo_server()?)
+        .tools(Vec::<String>::new())
+        .allowed_tools(["mcp__demo__double", "StructuredOutput"])
+        .json_schema(schema)
+        // Pin a model that supports disabling thinking. Newer models can
+        // require adaptive thinking even with the disabled option.
+        .model("claude-sonnet-4-6")
+        .thinking(ThinkingConfig::Disabled)
+        .effort(Effort::Low)
+        .max_budget_usd(0.5)
+        .max_turns(4)
+        .build();
+    // StructuredOutput completes the turn without another model call.
+    let model = support::serve(listener, 2, |step, body| match step {
+        0 => {
+            let tools = body["tools"].as_array().expect("model must see SDK tools");
+            let mcp = tools
+                .iter()
+                .find(|t| t["name"] == "mcp__demo__double")
+                .expect("MCP tool");
+            assert_eq!(mcp["input_schema"]["properties"]["n"]["type"], "integer");
+            let output = tools
+                .iter()
+                .find(|t| t["name"] == "StructuredOutput")
+                .expect("output tool");
+            assert_eq!(output["input_schema"]["required"], json!(["answer"]));
+            assert!(
+                body.get("thinking").is_none() || body["thinking"]["type"] == "disabled",
+                "unexpected thinking type: {}",
+                body["thinking"]["type"]
+            );
+            assert_eq!(body["output_config"]["effort"], "low");
+            Reply::Tool("mcp__demo__double", json!({"n":21}))
+        }
+        _ => {
+            assert!(
+                body["messages"].to_string().contains("double=42"),
+                "missing SDK tool result"
+            );
+            Reply::Tool("StructuredOutput", json!({"answer":42}))
+        }
+    });
+    let verify = async {
+        let mut messages = query("Double 21 and report the answer.", options).await?;
+        let mut output = None;
+        while let Some(msg) = messages.next().await {
+            if let Message::Result(result) = msg? {
+                assert!(!result.is_error);
+                output = result.structured_output;
+            }
+        }
+        assert_eq!(output, Some(json!({"answer":42})));
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, modifies only a temporary file"]
+async fn local_checkpoint_preview_and_rewind() -> TestResult {
+    check_rewind(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, restores a temporary file after resume"]
+async fn local_rewind_persisted_checkpoint() -> TestResult {
+    check_rewind(true).await
+}
+
+async fn check_rewind(resume: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("sample.txt");
+    std::fs::write(&file, "before\n")?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .no_session_persistence(false)
+        .enable_file_checkpointing(true)
+        .tools(["Read", "Edit"])
+        .allowed_tools(["Read", "Edit"])
+        .max_turns(4);
+    let model = support::serve(listener, 3, |step, _| match step {
+        0 => Reply::Tool("Read", json!({"file_path":file})),
+        1 => Reply::Tool(
+            "Edit",
+            json!({"file_path":file,"old_string":"before","new_string":"after"}),
+        ),
+        _ => Reply::Text("done"),
+    });
+    let verify = async {
+        let client = ClaudeClient::connect(options.clone().build()).await?;
+        client.send_message("Edit the fixture.").await?;
+        let mut turn = client.receive_response();
+        let mut checkpoint = None;
+        let mut session = None;
+        while let Some(msg) = turn.next().await {
+            match msg? {
+                Message::User(user) => {
+                    if let Some(id) = user.checkpoint_id() {
+                        assert!(checkpoint.replace(id.to_owned()).is_none());
+                    }
+                }
+                Message::Result(result) => {
+                    assert!(!result.is_error);
+                    session = Some(result.session_id);
+                }
+                _ => {}
+            }
+        }
+        drop(turn);
+        assert_eq!(std::fs::read_to_string(&file)?, "after\n");
+        let checkpoint = checkpoint.ok_or("missing replayed checkpoint UUID")?;
+        let session = session.ok_or("missing session")?;
+        let client = if resume {
+            client.close().await?;
+            ClaudeClient::connect(options.resume(&session).build()).await?
+        } else {
+            client
+        };
+        let preview = client.preview_rewind_files(&checkpoint).await?;
+        assert!(preview.can_rewind);
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            "after\n",
+            "preview modified file"
+        );
+        assert!(client.rewind_files(&checkpoint).await?.can_rewind);
+        assert_eq!(std::fs::read_to_string(&file)?, "before\n");
+        client.close().await?;
+        let store = SessionStore::new(dir.path().join("config"));
+        let info = store
+            .get_session_info(&session, Some(dir.path()))?
+            .ok_or("installed CLI transcript missing")?;
+        assert_eq!(info.first_prompt.as_deref(), Some("Edit the fixture."));
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, persists only in a temporary directory"]
+async fn local_session_fork_resume_and_delete() -> TestResult {
+    async fn turn(
+        options: ClaudeOptionsBuilder,
+        prompt: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let mut stream = query(prompt, options.build()).await?;
+        let mut id = None;
+        while let Some(item) = stream.next().await {
+            if let Message::Result(result) = item? {
+                assert!(!result.is_error);
+                id = Some(result.session_id);
+            }
+        }
+        id.ok_or_else(|| "missing session ID".into())
+    }
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .no_session_persistence(false)
+        .model("claude-opus-4-7")
+        .thinking(ThinkingConfig::Adaptive)
+        .thinking_display(ThinkingDisplay::Summarized)
+        .max_turns(1)
+        .tools(Vec::<String>::new());
+    let store = SessionStore::new(dir.path().join("config"));
+    let model = support::serve(listener, 3, |step, body| {
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["thinking"]["display"], "summarized");
+        let history = body["messages"].to_string();
+        assert!(history.contains("source-prompt"));
+        if step != 0 {
+            assert!(
+                history.contains("source-answer"),
+                "resume lost original context"
+            );
+        }
+        match step {
+            0 => Reply::Text("source-answer"),
+            1 => {
+                assert!(history.contains("offline-branch"));
+                Reply::Text("offline-answer")
+            }
+            _ => {
+                assert!(history.contains("native-branch"));
+                assert!(
+                    !history.contains("offline-answer"),
+                    "branch leaked into original"
+                );
+                Reply::Text("native-answer")
+            }
+        }
+    });
+    let verify = async {
+        let source_id = uuid::Uuid::new_v4().to_string();
+        let source = turn(options.clone().session_id(&source_id), "source-prompt").await?;
+        assert_eq!(source, source_id);
+        let list = SessionQuery::default().directory(dir.path());
+        let history = SessionQuery::default().directory(dir.path());
+        let sessions = store.list_sessions(list.clone())?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, source);
+        let original = store.get_session_messages(&source, history.clone())?;
+        assert_eq!(
+            original.first().and_then(|m| m.text()),
+            Some("source-prompt")
+        );
+        assert_eq!(
+            original.last().and_then(|m| m.text()),
+            Some("source-answer")
+        );
+        let fork = store
+            .fork_session(
+                &source,
+                ForkSessionOptions::default()
+                    .directory(dir.path())
+                    .up_to_message_id(&original.last().unwrap().uuid)
+                    .title("local branch"),
+            )?
+            .session_id;
+        assert_eq!(
+            turn(options.clone().resume(&fork), "offline-branch").await?,
+            fork
+        );
+        let branch_id = uuid::Uuid::new_v4().to_string();
+        let native = turn(
+            options
+                .resume(&source)
+                .fork_session(true)
+                .session_id(&branch_id),
+            "native-branch",
+        )
+        .await?;
+        assert_eq!(native, branch_id);
+        assert_ne!(native, source);
+        assert_ne!(native, fork);
+        assert_eq!(
+            store.get_session_messages(&source, history.clone())?,
+            original
+        );
+        assert_eq!(
+            store
+                .get_session_messages(&fork, history.clone())?
+                .last()
+                .and_then(|m| m.text()),
+            Some("offline-answer")
+        );
+        assert_eq!(
+            store
+                .get_session_messages(&native, history)?
+                .last()
+                .and_then(|m| m.text()),
+            Some("native-answer")
+        );
+        assert_eq!(store.list_sessions(list.clone())?.len(), 3);
+        store.delete_session(&fork, Some(dir.path()))?;
+        assert!(store.get_session_info(&fork, None)?.is_none());
+        assert_eq!(store.list_sessions(list)?.len(), 2);
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI and Bash, stops a temporary sleep task"]
+async fn local_stop_running_task() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .tools(["Bash"])
+        .allowed_tools(["Bash(sleep 15)"])
+        .max_turns(3)
+        .build();
+    let model = support::serve(listener, 2, |step, _| {
+        if step == 0 {
+            Reply::Tool(
+                "Bash",
+                json!({"command":"sleep 15","run_in_background":true}),
+            )
+        } else {
+            Reply::Text("done")
+        }
+    });
+    let verify = async {
+        let client = ClaudeClient::connect(options).await?;
+        client
+            .send_message("Run the background sleep fixture.")
+            .await?;
+        let mut task = None;
+        let mut stopped = false;
+        let mut done = false;
+        while !stopped || !done {
+            match client.next_message().await.ok_or("unexpected EOF")?? {
+                Message::System(event) if event.subtype == "task_started" => {
+                    let id = event.task_id().ok_or("missing task ID")?;
+                    client.stop_task(id).await?;
+                    task = Some(id.to_owned());
+                }
+                Message::System(event) if task.is_some() && event.task_id() == task.as_deref() => {
+                    let status = event
+                        .extra
+                        .get("status")
+                        .or_else(|| event.extra.get("patch").and_then(|p| p.get("status")));
+                    if let Some(status) = status.and_then(|s| s.as_str()) {
+                        stopped |= matches!(status, "stopped" | "killed");
+                    }
+                }
+                Message::Result(result) => {
+                    assert!(!result.is_error);
+                    assert!(task.is_some(), "no background task started");
+                    done = true;
+                }
+                _ => {}
+            }
+        }
+        client.close().await?;
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(12), run_fixture(model, verify)).await?
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
+async fn local_thinking_and_budget_limit() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .model("claude-sonnet-4-5-20250929")
+        .thinking(ThinkingConfig::Enabled {
+            budget_tokens: 2048,
+        })
+        .max_budget_usd(0.000001)
+        .tools(["Read"])
+        .max_turns(3)
+        .build();
+    let model = support::serve(listener, 1, |_, body| {
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 2048);
+        Reply::Tool("Read", json!({"file_path":dir.path().join("sample.txt")}))
+    });
+    let verify = async {
+        let mut stream = query("Read the fixture.", options).await?;
+        let mut limited = false;
+        let mut failed_exit = false;
+        while let Some(msg) = stream.next().await {
+            match msg {
+                Ok(Message::Result(result)) => {
+                    assert_eq!(result.subtype, "error_max_budget_usd");
+                    assert!(result.is_error);
+                    limited = true;
+                }
+                // Print mode exits unsuccessfully after the budget result.
+                Err(Error::ProcessExited { code: Some(1) }) if limited => failed_exit = true,
+                Err(err) => return Err(Box::<dyn std::error::Error>::from(err)),
+                _ => {}
+            }
+        }
+        assert!(limited && failed_exit);
+        Ok(())
+    };
+    run_fixture(model, verify).await
+}
+
+#[tokio::test]
 #[ignore = "requires a configured Claude account and makes a billable model request"]
 async fn live_query() -> TestResult {
-    let options = ClaudeOptions::builder()
+    let dir = tempfile::tempdir()?;
+    let mut options = ClaudeOptions::builder()
+        .cwd(dir.path())
         .no_session_persistence(true)
         .strict_mcp_config(true)
         .tools(Vec::<String>::new())
+        .system_prompt("Answer the short test request exactly.")
+        .max_budget_usd(0.25)
+        .effort(Effort::Low)
         .max_turns(1)
         .idle_timeout(Duration::from_secs(120))
-        .include_partial_messages(true)
-        .build();
-    let mut stream = query("Reply with the single word pong.", options).await?;
+        .include_partial_messages(true);
+    if let Some(model) = std::env::var_os("CLAUDE_SDK_TEST_MODEL") {
+        options = options.model(
+            model
+                .into_string()
+                .map_err(|_| "test model must be UTF-8")?,
+        );
+    }
+    let mut stream = query("Reply with the single word pong.", options.build()).await?;
     let mut assistant = false;
     let mut result = false;
+    let mut streamed = String::new();
     while let Some(item) = stream.next().await {
         match item? {
+            Message::StreamEvent(event) => {
+                if let Some(delta) = event.text_delta() {
+                    streamed.push_str(delta);
+                }
+            }
             Message::Assistant(msg) => {
-                assistant |= msg.text().is_some_and(|text| !text.trim().is_empty());
+                assistant |= msg
+                    .text()
+                    .is_some_and(|text| text.to_lowercase().contains("pong"));
             }
             Message::Result(msg) => {
-                assert!(!msg.is_error, "the CLI reported a failed turn");
+                // Remote error bodies can contain private request details.
+                assert!(
+                    !msg.is_error,
+                    "live request failed, check authentication, model availability and budget"
+                );
                 assert!(!msg.session_id.is_empty());
                 assert!(
                     msg.result
                         .as_deref()
                         .is_some_and(|s| s.to_lowercase().contains("pong"))
+                );
+                let output_tokens = msg.usage.as_ref().and_then(|u| u["output_tokens"].as_u64());
+                assert!(output_tokens.is_some_and(|n| n > 0), "missing output usage");
+                eprintln!(
+                    "live turn: output tokens {output_tokens:?}, estimated USD {:?}",
+                    msg.total_cost_usd
                 );
                 result = true;
             }
@@ -188,5 +685,9 @@ async fn live_query() -> TestResult {
         }
     }
     assert!(assistant && result);
+    assert!(
+        streamed.to_lowercase().contains("pong"),
+        "missing streamed answer"
+    );
     Ok(())
 }

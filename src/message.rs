@@ -53,6 +53,17 @@ pub struct SystemMessage {
     pub extra: Map<String, Value>,
 }
 
+impl SystemMessage {
+    /// Task identifier in a background task event, for use with
+    /// [`ClaudeClient::stop_task`](crate::ClaudeClient::stop_task).
+    pub fn task_id(&self) -> Option<&str> {
+        self.extra
+            .get("task_id")?
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    }
+}
+
 /// Assistant message frame (`type = "assistant"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssistantMessage {
@@ -108,6 +119,22 @@ pub struct UserMessage {
     pub uuid: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl UserMessage {
+    /// The UUID of a replayed top-level prompt, suitable for file rewind
+    /// when checkpointing is enabled. Tool results have their own UUIDs.
+    pub fn checkpoint_id(&self) -> Option<&str> {
+        if self.extra.get("isReplay") != Some(&Value::Bool(true))
+            || self.parent_tool_use_id.is_some()
+            || self.tool_use_result.is_some()
+            || matches!(&self.message.content, UserContent::Blocks(blocks)
+                if blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. })))
+        {
+            return None;
+        }
+        self.uuid.as_deref().filter(|id| !id.trim().is_empty())
+    }
 }
 
 /// Nested `message` object inside a [`UserMessage`].
@@ -576,6 +603,23 @@ mod tests {
         let encoded = serde_json::to_string(&msg).unwrap();
         let decoded: Message = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn only_replayed_prompts_are_checkpoint_candidates() {
+        let mut user = json!({
+            "uuid":"u1","message":{"role":"user","content":"edit"},
+        });
+        let parse = |value: &Value| serde_json::from_value::<UserMessage>(value.clone()).unwrap();
+        assert!(parse(&user).checkpoint_id().is_none());
+        user["isReplay"] = json!(true);
+        assert_eq!(parse(&user).checkpoint_id(), Some("u1"));
+        user["parent_tool_use_id"] = json!("t");
+        assert!(parse(&user).checkpoint_id().is_none());
+        user["parent_tool_use_id"] = Value::Null;
+        user["message"]["content"] =
+            json!([{"type":"tool_result","tool_use_id":"t","content":"ok"}]);
+        assert!(parse(&user).checkpoint_id().is_none());
     }
 
     #[test]

@@ -35,6 +35,10 @@ struct Session {
 pub struct ClaudeClient(Arc<Session>);
 
 impl ClaudeClient {
+    pub(crate) fn control(&self) -> &Control {
+        &self.0.control
+    }
+
     /// Spawn the local CLI, start the readers and wait for the initialize response.
     pub async fn connect(options: ClaudeOptions) -> Result<Self> {
         let idle_timeout = options.idle_timeout;

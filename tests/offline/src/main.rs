@@ -1,4 +1,5 @@
 mod edge;
+mod runtime;
 
 use std::io::{self, BufRead, Write};
 use std::process;
@@ -15,6 +16,9 @@ struct State {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--mcp-stdio") {
+        return runtime::stdio_server();
+    }
     if edge::run() {
         return;
     }

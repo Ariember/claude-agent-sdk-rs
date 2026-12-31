@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     process::ChildStdout,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
 };
 
@@ -30,10 +30,40 @@ use crate::{
 #[derive(Serialize)]
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub(crate) enum Request<'a> {
-    Initialize { hooks: Value },
+    Initialize {
+        hooks: Value,
+    },
     Interrupt,
-    SetPermissionMode { mode: PermissionMode },
-    SetModel { model: Option<&'a str> },
+    SetPermissionMode {
+        mode: PermissionMode,
+    },
+    SetModel {
+        model: Option<&'a str>,
+    },
+    McpStatus,
+    McpSetServers {
+        servers: BTreeMap<String, Value>,
+    },
+    McpReconnect {
+        #[serde(rename = "serverName")]
+        server_name: &'a str,
+    },
+    McpToggle {
+        #[serde(rename = "serverName")]
+        server_name: &'a str,
+        enabled: bool,
+    },
+    StopTask {
+        task_id: &'a str,
+    },
+    RewindFiles {
+        user_message_id: &'a str,
+        dry_run: bool,
+    },
+    GetContextUsage,
+    SetMaxThinkingTokens {
+        max_thinking_tokens: Option<u32>,
+    },
 }
 
 impl Request<'_> {
@@ -43,6 +73,14 @@ impl Request<'_> {
             Self::Interrupt => "interrupt",
             Self::SetPermissionMode { .. } => "set_permission_mode",
             Self::SetModel { .. } => "set_model",
+            Self::McpStatus => "mcp_status",
+            Self::McpSetServers { .. } => "mcp_set_servers",
+            Self::McpReconnect { .. } => "mcp_reconnect",
+            Self::McpToggle { .. } => "mcp_toggle",
+            Self::StopTask { .. } => "stop_task",
+            Self::RewindFiles { .. } => "rewind_files",
+            Self::GetContextUsage => "get_context_usage",
+            Self::SetMaxThinkingTokens { .. } => "set_max_thinking_tokens",
         }
     }
 }
@@ -214,7 +252,7 @@ fn request_id(frame: &Value) -> Result<&str> {
 
 struct Router {
     pending: Arc<Replies>,
-    handlers: Arc<Handlers>,
+    handlers: watch::Receiver<Arc<Handlers>>,
     messages: mpsc::Sender<Message>,
     timeout: Duration,
 }
@@ -258,7 +296,9 @@ impl Router {
                         return Err(Error::Protocol("duplicate control request_id"));
                     }
                     let request = frame["request"].take();
-                    let handlers = self.handlers.clone();
+                    // Snapshot at dispatch so a server update never changes an
+                    // in-flight call or holds the registry lock over an await.
+                    let handlers = self.handlers.borrow().clone();
                     let writer = writer.clone();
                     let timeout = self.timeout;
                     let key = id.clone();
@@ -294,9 +334,11 @@ impl Router {
 
 pub(crate) struct Control {
     pub transport: Transport,
+    pub handlers: watch::Sender<Arc<Handlers>>,
+    pub mcp_update: tokio::sync::Mutex<()>,
     pending: Arc<Replies>,
     counter: AtomicU64,
-    timeout: Duration,
+    pub timeout: Duration,
 }
 
 impl Control {
@@ -308,15 +350,18 @@ impl Control {
         let init = Request::Initialize {
             hooks: hook_config(&options.handlers),
         };
+        let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
         let router = Router {
             pending: pending.clone(),
-            handlers: Arc::new(options.handlers.clone()),
+            handlers: routes,
             messages,
             timeout,
         };
         let transport = Transport::spawn(&options, |frames, writer| router.run(frames, writer))?;
         let control = Self {
             transport,
+            handlers,
+            mcp_update: tokio::sync::Mutex::new(()),
             pending,
             counter: AtomicU64::new(1),
             timeout,

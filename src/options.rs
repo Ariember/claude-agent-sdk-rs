@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    Error, HookEvent, HookOutput, HookRequest, PermissionDecision, Result, ToolPermissionRequest,
+    Error, HookEvent, HookOutput, HookRequest, McpServer, PermissionDecision, Result,
+    ToolPermissionRequest,
 };
 
 /// CLI permission policy. The CLI evaluates its own rules before asking the SDK.
@@ -40,7 +41,54 @@ impl PermissionMode {
     }
 }
 
-type Callback<T, U> = Arc<dyn Fn(T) -> BoxFuture<'static, U> + Send + Sync>;
+/// Reasoning effort level for the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+/// Extended thinking configuration for the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ThinkingConfig {
+    Adaptive,
+    Enabled { budget_tokens: u32 },
+    Disabled,
+}
+
+/// Whether a supporting model should return a thinking summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    Summarized,
+    Omitted,
+}
+
+const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
+
+fn is_env_truthy(value: &OsStr) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+pub(crate) type Callback<T, U> = Arc<dyn Fn(T) -> BoxFuture<'static, U> + Send + Sync>;
+pub(crate) type McpCallback = Callback<Value, Result<Option<Value>>>;
 pub(crate) type StderrCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
@@ -54,7 +102,7 @@ pub(crate) struct Hook {
 pub(crate) struct Handlers {
     pub permission: Option<Callback<ToolPermissionRequest, PermissionDecision>>,
     pub hooks: Vec<Hook>,
-    pub servers: BTreeMap<String, Callback<Value, Result<Option<Value>>>>,
+    pub servers: BTreeMap<String, McpCallback>,
 }
 
 /// Launch configuration, including credentials supplied via the child environment.
@@ -67,13 +115,23 @@ pub struct ClaudeOptions {
     pub(crate) env: BTreeMap<OsString, Option<OsString>>,
     model: Option<String>,
     permission_mode: Option<PermissionMode>,
+    effort: Option<Effort>,
+    thinking: Option<ThinkingConfig>,
+    thinking_display: Option<ThinkingDisplay>,
     system_prompt: Option<String>,
     append_system_prompt: Option<String>,
     max_turns: Option<u32>,
+    max_budget_usd: Option<f64>,
+    json_schema: Option<Value>,
     tools: Option<Vec<String>>,
     allowed_tools: Vec<String>,
     disallowed_tools: Vec<String>,
     resume: Option<String>,
+    session_id: Option<String>,
+    continue_conversation: bool,
+    fork_session: bool,
+    file_checkpointing: bool,
+    replay_user_messages: bool,
     partial_messages: bool,
     hook_events: bool,
     no_session_persistence: bool,
@@ -97,13 +155,23 @@ impl Default for ClaudeOptions {
             env: BTreeMap::new(),
             model: None,
             permission_mode: None,
+            effort: None,
+            thinking: None,
+            thinking_display: None,
             system_prompt: None,
             append_system_prompt: None,
             max_turns: None,
+            max_budget_usd: None,
+            json_schema: None,
             tools: None,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             resume: None,
+            session_id: None,
+            continue_conversation: false,
+            fork_session: false,
+            file_checkpointing: false,
+            replay_user_messages: false,
             partial_messages: false,
             hook_events: false,
             no_session_persistence: false,
@@ -144,7 +212,7 @@ impl ClaudeOptions {
             None if self.inherit_env => std::env::var_os("CLAUDE_CODE_SIMPLE"),
             None => None,
         };
-        self.bare || value.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        self.bare || value.as_deref().is_some_and(is_env_truthy)
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -161,11 +229,60 @@ impl ClaudeOptions {
         if self.max_turns == Some(0) {
             return Err(Error::InvalidOption("max_turns must be positive"));
         }
+        if let Some(budget) = self.max_budget_usd
+            && (!budget.is_finite() || budget <= 0.0)
+        {
+            return Err(Error::InvalidOption(
+                "max_budget_usd must be a positive finite number",
+            ));
+        }
+        if matches!(
+            self.thinking,
+            Some(ThinkingConfig::Enabled { budget_tokens: 0 })
+        ) {
+            return Err(Error::InvalidOption(
+                "thinking budget_tokens must be positive",
+            ));
+        }
+        if self.thinking_display.is_some() && self.thinking == Some(ThinkingConfig::Disabled) {
+            return Err(Error::InvalidOption(
+                "thinking_display conflicts with disabled thinking",
+            ));
+        }
+        if let Some(schema) = &self.json_schema {
+            crate::compile_schema(schema)?;
+        }
         if self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("model cannot be empty"));
         }
         if self.resume.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("resume requires a session ID or name"));
+        }
+        if self.continue_conversation && self.resume.is_some() {
+            return Err(Error::InvalidOption(
+                "continue_conversation cannot be combined with resume",
+            ));
+        }
+        if self.fork_session && !self.continue_conversation && self.resume.is_none() {
+            return Err(Error::InvalidOption(
+                "fork_session requires resume or continue_conversation",
+            ));
+        }
+        if let Some(id) = &self.session_id {
+            crate::sessions::parse_strict_uuid(id)?;
+            if !self.fork_session && (self.resume.is_some() || self.continue_conversation) {
+                return Err(Error::InvalidOption(
+                    "a new session_id on resume requires fork_session",
+                ));
+            }
+        }
+        if self.file_checkpointing
+            && let Some(override_value) = self.env_override(FILE_CHECKPOINTING_ENV)
+            && !override_value.as_deref().is_some_and(is_env_truthy)
+        {
+            return Err(Error::InvalidOption(
+                "enable_file_checkpointing conflicts with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING",
+            ));
         }
         if self.handlers.servers.keys().any(|s| s.trim().is_empty()) {
             return Err(Error::InvalidOption("MCP server names cannot be empty"));
@@ -201,6 +318,12 @@ impl ClaudeOptions {
             ("--no-session-persistence", self.no_session_persistence),
             ("--bare", self.bare),
             ("--strict-mcp-config", self.strict_mcp_config),
+            ("--continue", self.continue_conversation),
+            ("--fork-session", self.fork_session),
+            (
+                "--replay-user-messages",
+                self.replay_user_messages || self.file_checkpointing,
+            ),
         ] {
             if enabled {
                 args.push(flag.into());
@@ -213,12 +336,14 @@ impl ClaudeOptions {
                 "--permission-mode",
                 self.permission_mode.map(PermissionMode::as_str),
             ),
+            ("--effort", self.effort.map(Effort::as_str)),
             ("--system-prompt", self.system_prompt.as_deref()),
             (
                 "--append-system-prompt",
                 self.append_system_prompt.as_deref(),
             ),
             ("--resume", self.resume.as_deref()),
+            ("--session-id", self.session_id.as_deref()),
         ] {
             if let Some(value) = value {
                 args.push(format!("{flag}={value}"));
@@ -226,6 +351,27 @@ impl ClaudeOptions {
         }
         if let Some(limit) = self.max_turns {
             args.push(format!("--max-turns={limit}"));
+        }
+        if let Some(budget) = self.max_budget_usd {
+            args.push(format!("--max-budget-usd={budget}"));
+        }
+        if let Some(thinking) = self.thinking {
+            match thinking {
+                ThinkingConfig::Adaptive => args.push("--thinking=adaptive".into()),
+                ThinkingConfig::Enabled { budget_tokens } => {
+                    args.push(format!("--max-thinking-tokens={budget_tokens}"));
+                }
+                ThinkingConfig::Disabled => args.push("--thinking=disabled".into()),
+            }
+        }
+        if let Some(display) = self.thinking_display {
+            args.push(match display {
+                ThinkingDisplay::Summarized => "--thinking-display=summarized".into(),
+                ThinkingDisplay::Omitted => "--thinking-display=omitted".into(),
+            });
+        }
+        if let Some(schema) = &self.json_schema {
+            args.push(format!("--json-schema={schema}"));
         }
         if let Some(tools) = &self.tools {
             args.push(format!("--tools={}", tools.join(",")));
@@ -306,6 +452,24 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Reasoning effort. Availability depends on the selected model.
+    pub fn effort(mut self, effort: Effort) -> Self {
+        self.0.effort = Some(effort);
+        self
+    }
+
+    /// Request adaptive, budgeted or disabled thinking where supported.
+    pub fn thinking(mut self, thinking: ThinkingConfig) -> Self {
+        self.0.thinking = Some(thinking);
+        self
+    }
+
+    /// Control whether thinking summaries appear in the response.
+    pub fn thinking_display(mut self, display: ThinkingDisplay) -> Self {
+        self.0.thinking_display = Some(display);
+        self
+    }
+
     pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.0.system_prompt = Some(prompt.into());
         self
@@ -318,6 +482,18 @@ impl ClaudeOptionsBuilder {
 
     pub fn max_turns(mut self, limit: u32) -> Self {
         self.0.max_turns = Some(limit);
+        self
+    }
+
+    /// Cap estimated API spend in USD for the session. Must be positive and finite.
+    pub fn max_budget_usd(mut self, amount: f64) -> Self {
+        self.0.max_budget_usd = Some(amount);
+        self
+    }
+
+    /// Request structured output using a locally validated object schema.
+    pub fn json_schema(mut self, schema: Value) -> Self {
+        self.0.json_schema = Some(schema);
         self
     }
 
@@ -337,8 +513,40 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Assign a UUID to a new session, including a fork of an existing session.
+    pub fn session_id(mut self, id: impl Into<String>) -> Self {
+        self.0.session_id = Some(id.into());
+        self
+    }
+
     pub fn resume(mut self, session: impl Into<String>) -> Self {
         self.0.resume = Some(session.into());
+        self
+    }
+
+    /// Continue the most recent conversation in the working directory.
+    /// Mutually exclusive with `resume`.
+    pub fn continue_conversation(mut self, enabled: bool) -> Self {
+        self.0.continue_conversation = enabled;
+        self
+    }
+
+    /// Create a new session ID instead of reusing the original when resuming or continuing.
+    pub fn fork_session(mut self, enabled: bool) -> Self {
+        self.0.fork_session = enabled;
+        self
+    }
+
+    /// Enable SDK file checkpointing (`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`)
+    /// and `--replay-user-messages` so user message UUIDs can be used to rewind files.
+    pub fn enable_file_checkpointing(mut self, enabled: bool) -> Self {
+        self.0.file_checkpointing = enabled;
+        self
+    }
+
+    /// Re-emit user messages from stdin back on stdout for acknowledgment.
+    pub fn replay_user_messages(mut self, enabled: bool) -> Self {
+        self.0.replay_user_messages = enabled;
         self
     }
 
@@ -431,6 +639,15 @@ impl ClaudeOptionsBuilder {
         self
     }
 
+    /// Register a server of named tools, replacing any server with this name.
+    pub fn sdk_mcp_server(mut self, server: McpServer) -> Self {
+        self.0
+            .handlers
+            .servers
+            .insert(server.name().to_owned(), server.into_callback());
+        self
+    }
+
     /// Route raw JSON-RPC messages to a named in-process SDK MCP server.
     /// Return Ok(None) to acknowledge a notification without a JSON-RPC reply.
     pub fn mcp_server<F, Fut>(mut self, name: impl Into<String>, callback: F) -> Self
@@ -445,71 +662,16 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    pub fn build(self) -> ClaudeOptions {
+    pub fn build(mut self) -> ClaudeOptions {
+        if self.0.file_checkpointing && self.0.env_override(FILE_CHECKPOINTING_ENV).is_none() {
+            self.set_env(
+                OsString::from(FILE_CHECKPOINTING_ENV),
+                Some(OsString::from("1")),
+            );
+        }
         self.0
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hooks_cannot_silently_disappear_in_bare_mode() {
-        let hooks =
-            ClaudeOptions::builder()
-                .env_clear()
-                .hook(HookEvent::PreToolUse, None, |_| async {
-                    HookOutput::deny("blocked")
-                });
-        assert!(matches!(
-            hooks.clone().bare(true).build().validate(),
-            Err(Error::InvalidOption(_))
-        ));
-        let simple = hooks.env("CLAUDE_CODE_SIMPLE", "1");
-        assert!(matches!(
-            simple.clone().build().validate(),
-            Err(Error::InvalidOption(_))
-        ));
-        assert!(
-            simple
-                .env_remove("CLAUDE_CODE_SIMPLE")
-                .build()
-                .validate()
-                .is_ok()
-        );
-        assert!(
-            ClaudeOptions::builder()
-                .bare(true)
-                .build()
-                .validate()
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn options_are_separate_from_the_user_message() {
-        let options = ClaudeOptions::builder()
-            .model("sonnet")
-            .system_prompt("--dangerously-skip-permissions")
-            .tools(Vec::<String>::new())
-            .permission_mode(PermissionMode::Plan)
-            .can_use_tool(|_| async { PermissionDecision::allow() })
-            .build();
-        let args = options.args();
-        assert!(
-            args.windows(2)
-                .any(|w| w == ["--permission-prompt-tool", "stdio"])
-        );
-        assert!(args.contains(&"--permission-mode=plan".into()));
-        assert!(args.contains(&"--tools=".into()));
-        assert!(args.contains(&"--system-prompt=--dangerously-skip-permissions".into()));
-        assert!(!args.contains(&"--dangerously-skip-permissions".into()));
-        assert!(
-            !ClaudeOptions::default()
-                .args()
-                .iter()
-                .any(|s| s == "--permission-prompt-tool")
-        );
-    }
-}
+mod tests;

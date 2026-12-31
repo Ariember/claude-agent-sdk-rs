@@ -4,7 +4,8 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A CLI diagnostic which may contain private input. Formatting stays redacted.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
+#[serde(transparent)]
 pub struct ControlError(pub(crate) String);
 
 impl ControlError {
