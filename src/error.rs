@@ -76,6 +76,9 @@ pub enum Error {
     #[error("Claude closed the stream before the turn result")]
     MissingResult,
 
+    #[error("NDJSON message exceeds the configured limit of {limit} bytes")]
+    MessageTooLarge { limit: usize },
+
     #[error(
         "message buffer is full ({capacity} frames), consume the stream or increase the capacity"
     )]

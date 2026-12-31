@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::Error;
+use crate::{Error, PermissionMode};
 
 const ALL_KNOWN_EVENTS: &[(HookEvent, &str)] = &[
     (HookEvent::PreToolUse, "PreToolUse"),
@@ -827,4 +827,529 @@ fn hook_input_types_are_reexported_and_handle_diverse_tool_responses_and_agent_c
     let parsed = make_hook_request(stop_in_subagent).typed_input().unwrap();
     assert_eq!(parsed.agent_id(), Some("sub_99"));
     assert_eq!(parsed.agent_type(), Some("Explore"));
+}
+
+#[test]
+fn permission_update_roundtrips_all_variants_behaviors_and_destinations() {
+    let behaviors = [
+        (PermissionBehavior::Allow, "allow"),
+        (PermissionBehavior::Deny, "deny"),
+        (PermissionBehavior::Ask, "ask"),
+    ];
+    for (behavior, wire) in behaviors {
+        assert_eq!(behavior.as_str(), wire);
+        assert_eq!(behavior.to_string(), wire);
+        assert_eq!(serde_json::to_value(behavior).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<PermissionBehavior>(json!(wire)).unwrap(),
+            behavior
+        );
+    }
+
+    let destinations = [
+        (PermissionUpdateDestination::UserSettings, "userSettings"),
+        (
+            PermissionUpdateDestination::ProjectSettings,
+            "projectSettings",
+        ),
+        (PermissionUpdateDestination::LocalSettings, "localSettings"),
+        (PermissionUpdateDestination::Session, "session"),
+        (PermissionUpdateDestination::CliArg, "cliArg"),
+    ];
+    for (destination, wire) in destinations {
+        assert_eq!(destination.as_str(), wire);
+        assert_eq!(destination.to_string(), wire);
+        assert_eq!(serde_json::to_value(destination).unwrap(), json!(wire));
+        assert_eq!(
+            serde_json::from_value::<PermissionUpdateDestination>(json!(wire)).unwrap(),
+            destination
+        );
+    }
+
+    let cases = [
+        (
+            PermissionUpdate::add_rules(
+                [
+                    PermissionRuleValue::new("Read"),
+                    PermissionRuleValue::with_content("Bash", "git status"),
+                ],
+                PermissionBehavior::Allow,
+                PermissionUpdateDestination::Session,
+            ),
+            "addRules",
+            PermissionUpdateDestination::Session,
+            json!({
+                "type": "addRules",
+                "rules": [
+                    { "toolName": "Read" },
+                    { "toolName": "Bash", "ruleContent": "git status" }
+                ],
+                "behavior": "allow",
+                "destination": "session"
+            }),
+        ),
+        (
+            PermissionUpdate::replace_rules(
+                [],
+                PermissionBehavior::Ask,
+                PermissionUpdateDestination::ProjectSettings,
+            ),
+            "replaceRules",
+            PermissionUpdateDestination::ProjectSettings,
+            json!({
+                "type": "replaceRules",
+                "rules": [],
+                "behavior": "ask",
+                "destination": "projectSettings"
+            }),
+        ),
+        (
+            PermissionUpdate::remove_rules(
+                [PermissionRuleValue::with_content("Bash", "rm -rf *")],
+                PermissionBehavior::Deny,
+                PermissionUpdateDestination::LocalSettings,
+            ),
+            "removeRules",
+            PermissionUpdateDestination::LocalSettings,
+            json!({
+                "type": "removeRules",
+                "rules": [{ "toolName": "Bash", "ruleContent": "rm -rf *" }],
+                "behavior": "deny",
+                "destination": "localSettings"
+            }),
+        ),
+        (
+            PermissionUpdate::set_mode(
+                PermissionMode::AcceptEdits,
+                PermissionUpdateDestination::UserSettings,
+            ),
+            "setMode",
+            PermissionUpdateDestination::UserSettings,
+            json!({
+                "type": "setMode",
+                "mode": "acceptEdits",
+                "destination": "userSettings"
+            }),
+        ),
+        (
+            PermissionUpdate::add_directories(
+                ["/workspace/extra", "/workspace/shared"],
+                PermissionUpdateDestination::CliArg,
+            ),
+            "addDirectories",
+            PermissionUpdateDestination::CliArg,
+            json!({
+                "type": "addDirectories",
+                "directories": ["/workspace/extra", "/workspace/shared"],
+                "destination": "cliArg"
+            }),
+        ),
+        (
+            PermissionUpdate::remove_directories(
+                ["/workspace/tmp"],
+                PermissionUpdateDestination::Session,
+            ),
+            "removeDirectories",
+            PermissionUpdateDestination::Session,
+            json!({
+                "type": "removeDirectories",
+                "directories": ["/workspace/tmp"],
+                "destination": "session"
+            }),
+        ),
+    ];
+
+    for (update, expected_type, expected_dest, expected_wire) in cases {
+        assert_eq!(update.update_type(), expected_type);
+        assert_eq!(update.destination(), expected_dest);
+        assert_eq!(serde_json::to_value(&update).unwrap(), expected_wire);
+        assert_eq!(
+            PermissionUpdate::try_from(expected_wire.clone()).unwrap(),
+            update
+        );
+        assert_eq!(
+            serde_json::from_value::<PermissionUpdate>(expected_wire).unwrap(),
+            update
+        );
+        let retargeted = update
+            .clone()
+            .with_destination(PermissionUpdateDestination::CliArg);
+        assert_eq!(
+            retargeted.destination(),
+            PermissionUpdateDestination::CliArg
+        );
+    }
+
+    // `PermissionMode` alias ("manual" -> Default) works inside `setMode`.
+    let manual_mode = PermissionUpdate::try_from(json!({
+        "type": "setMode",
+        "mode": "manual",
+        "destination": "session"
+    }))
+    .unwrap();
+    assert_eq!(
+        manual_mode,
+        PermissionUpdate::set_mode(
+            PermissionMode::Default,
+            PermissionUpdateDestination::Session
+        )
+    );
+}
+
+#[test]
+fn permission_decision_into_wire_emits_updated_permissions_and_preserves_compat() {
+    let original = json!({ "command": "git status" });
+    let updated_input = json!({ "command": "git status --short" });
+    let updates = vec![
+        PermissionUpdate::add_rules(
+            [PermissionRuleValue::with_content("Bash", "git status")],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::LocalSettings,
+        ),
+        PermissionUpdate::set_mode(
+            PermissionMode::AcceptEdits,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::add_directories(
+            ["/repo/docs"],
+            PermissionUpdateDestination::ProjectSettings,
+        ),
+    ];
+
+    // Empty updates omit `updatedPermissions` on the wire and equal `allow()`.
+    assert_eq!(
+        PermissionDecision::allow_with_permissions([]),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        PermissionDecision::allow_with_input_and_permissions(updated_input.clone(), []),
+        PermissionDecision::allow_with_input(updated_input.clone())
+    );
+    let explicit_empty = PermissionDecision::AllowWithPermissions {
+        updated_input: None,
+        updated_permissions: Vec::new(),
+    }
+    .into_wire(original.clone())
+    .unwrap();
+    assert_eq!(
+        explicit_empty,
+        json!({
+            "behavior": "allow",
+            "updatedInput": original
+        })
+    );
+    assert!(explicit_empty.get("updatedPermissions").is_none());
+
+    let wire = PermissionDecision::allow_with_permissions(updates.clone())
+        .into_wire(original.clone())
+        .unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "behavior": "allow",
+            "updatedInput": original,
+            "updatedPermissions": [
+                {
+                    "type": "addRules",
+                    "rules": [{ "toolName": "Bash", "ruleContent": "git status" }],
+                    "behavior": "allow",
+                    "destination": "localSettings"
+                },
+                {
+                    "type": "setMode",
+                    "mode": "acceptEdits",
+                    "destination": "session"
+                },
+                {
+                    "type": "addDirectories",
+                    "directories": ["/repo/docs"],
+                    "destination": "projectSettings"
+                }
+            ]
+        })
+    );
+
+    let wire_both = PermissionDecision::allow_with_input_and_permissions(
+        updated_input.clone(),
+        [PermissionUpdate::remove_directories(
+            ["/repo/tmp"],
+            PermissionUpdateDestination::UserSettings,
+        )],
+    )
+    .into_wire(original)
+    .unwrap();
+    assert_eq!(
+        wire_both,
+        json!({
+            "behavior": "allow",
+            "updatedInput": updated_input,
+            "updatedPermissions": [
+                {
+                    "type": "removeDirectories",
+                    "directories": ["/repo/tmp"],
+                    "destination": "userSettings"
+                }
+            ]
+        })
+    );
+}
+
+#[test]
+fn permission_decision_into_wire_rejects_invalid_updated_permissions_without_leaking() {
+    let secret = "SECRET_PERM_TOKEN_42";
+    let invalid_updates = [
+        PermissionUpdate::add_rules(
+            [],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::remove_rules(
+            [],
+            PermissionBehavior::Deny,
+            PermissionUpdateDestination::LocalSettings,
+        ),
+        PermissionUpdate::add_rules(
+            [PermissionRuleValue::new("   ")],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::add_rules(
+            [PermissionRuleValue::new(format!("{secret}\nBash"))],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::add_rules(
+            [PermissionRuleValue::with_content("Bash", "   ")],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::add_rules(
+            [PermissionRuleValue::with_content(
+                "Bash",
+                format!("{secret}\0cmd"),
+            )],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::Session,
+        ),
+        PermissionUpdate::add_directories(
+            Vec::<String>::new(),
+            PermissionUpdateDestination::UserSettings,
+        ),
+        PermissionUpdate::remove_directories(
+            Vec::<String>::new(),
+            PermissionUpdateDestination::CliArg,
+        ),
+        PermissionUpdate::add_directories(["   "], PermissionUpdateDestination::ProjectSettings),
+        PermissionUpdate::remove_directories(
+            [format!("/tmp/{secret}\0dir")],
+            PermissionUpdateDestination::Session,
+        ),
+    ];
+
+    for bad in invalid_updates {
+        let err = PermissionDecision::allow_with_permissions([bad])
+            .into_wire(json!({ "command": "pwd" }))
+            .expect_err("invalid permission update must fail");
+        assert!(!err.contains(secret));
+    }
+}
+
+#[test]
+fn permission_suggestions_parse_known_unknown_and_reject_malformed_without_leaking() {
+    // Absent suggestions decode to empty vectors.
+    let no_suggestions: ToolPermissionRequest = serde_json::from_value(json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Read",
+        "input": { "file_path": "Cargo.toml" }
+    }))
+    .unwrap();
+    assert!(
+        no_suggestions
+            .typed_permission_suggestions()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(no_suggestions.permission_updates().unwrap().is_empty());
+
+    // Mixed known and future unknown suggestions decode losslessly via `typed_permission_suggestions`.
+    let raw = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "cargo check" },
+        "permission_suggestions": [
+            {
+                "type": "addRules",
+                "rules": [{ "toolName": "Bash", "ruleContent": "cargo check" }],
+                "behavior": "allow",
+                "destination": "localSettings"
+            },
+            {
+                "type": "setMode",
+                "mode": "acceptEdits",
+                "destination": "session"
+            },
+            {
+                "type": "futurePermissionPolicy",
+                "destination": "projectSettings",
+                "scope": { "nested": true }
+            }
+        ]
+    });
+    let req: ToolPermissionRequest = serde_json::from_value(raw).unwrap();
+    let parsed = req.typed_permission_suggestions().unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].suggestion_type(), "addRules");
+    assert_eq!(
+        parsed[0].as_update(),
+        Some(&PermissionUpdate::add_rules(
+            [PermissionRuleValue::with_content("Bash", "cargo check")],
+            PermissionBehavior::Allow,
+            PermissionUpdateDestination::LocalSettings,
+        ))
+    );
+    assert_eq!(parsed[1].suggestion_type(), "setMode");
+    assert_eq!(
+        parsed[1].clone().into_update(),
+        Some(PermissionUpdate::set_mode(
+            PermissionMode::AcceptEdits,
+            PermissionUpdateDestination::Session,
+        ))
+    );
+    assert_eq!(parsed[2].suggestion_type(), "futurePermissionPolicy");
+    assert_eq!(parsed[2].as_update(), None);
+    assert_eq!(
+        serde_json::to_value(&parsed[2]).unwrap(),
+        json!({
+            "type": "futurePermissionPolicy",
+            "destination": "projectSettings",
+            "scope": { "nested": true }
+        })
+    );
+
+    // Strict `permission_updates()` rejects unknown suggestions instead of silently dropping them.
+    let unknown_err = req.permission_updates().unwrap_err();
+    assert!(matches!(unknown_err, Error::Protocol(_)));
+
+    // Known-only suggestions succeed in `permission_updates()` and on `PermissionRequestHookInput`.
+    let known_only = json!({
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "README.md" },
+        "permission_suggestions": [
+            {
+                "type": "addDirectories",
+                "directories": ["/repo/docs"],
+                "destination": "cliArg"
+            }
+        ]
+    });
+    let hook_input = make_hook_request(known_only).typed_input().unwrap();
+    let HookInput::PermissionRequest(perm_hook) = hook_input else {
+        panic!("expected PermissionRequest hook input");
+    };
+    let updates = perm_hook.permission_updates().unwrap();
+    assert_eq!(
+        updates,
+        vec![PermissionUpdate::add_directories(
+            ["/repo/docs"],
+            PermissionUpdateDestination::CliArg
+        )]
+    );
+    assert_eq!(
+        perm_hook.typed_permission_suggestions().unwrap(),
+        vec![PermissionSuggestion::from(updates[0].clone())]
+    );
+
+    // Malformed known suggestions MUST fail strictly (never fall back to Unknown) and NEVER leak secrets.
+    let secret = "SUPER_SECRET_SUGGESTION_VALUE_777";
+    let invalid_entries = [
+        json!(secret),
+        json!([secret]),
+        json!(null),
+        json!({ "destination": secret }),
+        json!({ "type": 123, "secret": secret }),
+        json!({ "type": "   ", "secret": secret }),
+        json!({ "type": "addRules", "behavior": "allow", "secret": secret }),
+        json!({
+            "type": "addRules",
+            "rules": [],
+            "behavior": "allow",
+            "destination": "session"
+        }),
+        json!({
+            "type": "addRules",
+            "rules": [{ "toolName": secret }],
+            "behavior": "invalid",
+            "destination": "session"
+        }),
+        json!({
+            "type": "replaceRules",
+            "rules": [{ "toolName": "Bash", "ruleContent": secret }],
+            "behavior": "allow",
+            "destination": "badDest"
+        }),
+        json!({
+            "type": "removeRules",
+            "rules": [{ "toolName": format!("{secret}\0bad") }],
+            "behavior": "deny",
+            "destination": "localSettings"
+        }),
+        json!({
+            "type": "setMode",
+            "mode": secret,
+            "destination": "session"
+        }),
+        json!({
+            "type": "addDirectories",
+            "directories": [],
+            "destination": "userSettings"
+        }),
+        json!({
+            "type": "removeDirectories",
+            "directories": [format!("/path/{secret}\0x")],
+            "destination": "cliArg"
+        }),
+    ];
+
+    for bad_entry in invalid_entries {
+        let req: ToolPermissionRequest = serde_json::from_value(json!({
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": { "command": "ls" },
+            "permission_suggestions": [bad_entry.clone()]
+        }))
+        .unwrap();
+
+        let suggestion_err = req
+            .typed_permission_suggestions()
+            .expect_err("malformed suggestion must fail");
+        assert!(matches!(suggestion_err, Error::Protocol(_)));
+        assert!(!suggestion_err.to_string().contains(secret));
+        assert!(!format!("{suggestion_err:?}").contains(secret));
+
+        let update_err = req
+            .permission_updates()
+            .expect_err("malformed update must fail");
+        assert!(matches!(update_err, Error::Protocol(_)));
+        assert!(!update_err.to_string().contains(secret));
+
+        let serde_suggestion_err =
+            serde_json::from_value::<PermissionSuggestion>(bad_entry.clone()).unwrap_err();
+        assert!(!serde_suggestion_err.to_string().contains(secret));
+
+        let serde_update_err = serde_json::from_value::<PermissionUpdate>(bad_entry).unwrap_err();
+        assert!(!serde_update_err.to_string().contains(secret));
+    }
+
+    // Verify crate-root re-exports through `pub use callbacks::*`.
+    let _: crate::PermissionBehavior = PermissionBehavior::Allow;
+    let _: crate::PermissionUpdateDestination = PermissionUpdateDestination::Session;
+    let _: crate::PermissionRuleValue = PermissionRuleValue::new("Read");
+    let _: crate::PermissionUpdate =
+        PermissionUpdate::set_mode(PermissionMode::Plan, PermissionUpdateDestination::Session);
+    let _: crate::PermissionSuggestion =
+        PermissionSuggestion::Unknown(crate::UnknownPermissionSuggestion {
+            kind: "future".to_owned(),
+            extra: Default::default(),
+        });
 }

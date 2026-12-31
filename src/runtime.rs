@@ -35,7 +35,7 @@ pub enum McpServerConfig {
 }
 
 impl McpServerConfig {
-    fn prepare(self, name: &str, handlers: &mut Handlers) -> Result<Value> {
+    pub(crate) fn prepare(self, name: &str, handlers: &mut Handlers) -> Result<Value> {
         if name.trim().is_empty() {
             return Err(Error::InvalidOption("MCP server name cannot be empty"));
         }
@@ -288,5 +288,81 @@ impl ClaudeClient {
             })
             .await?;
         Ok(())
+    }
+}
+
+/// Per-server overrides can only narrow a permissive session policy.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpPermissionMode {
+    Default,
+    Auto,
+}
+
+impl ClaudeClient {
+    /// Effective settings, sources and applied overrides. May contain secrets.
+    pub async fn get_settings(&self) -> Result<Value> {
+        let reply = self.control().request(Request::GetSettings).await?;
+        if !reply["effective"].is_object() {
+            return Err(Error::Protocol("invalid get_settings response"));
+        }
+        Ok(reply)
+    }
+
+    /// Update in-memory flag settings. Does not write settings files.
+    pub async fn apply_flag_settings(&self, settings: Value) -> Result<()> {
+        if !settings.is_object() {
+            return Err(Error::InvalidOption("expected a settings object"));
+        }
+        self.control()
+            .request(Request::ApplyFlagSettings {
+                settings: &settings,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Override one server, or clear with None. A successful registration
+    /// for a server not yet known to the CLI may include a warning.
+    pub async fn set_mcp_permission_mode_override(
+        &self,
+        server_name: &str,
+        mode: Option<McpPermissionMode>,
+    ) -> Result<Option<ControlError>> {
+        if server_name.trim().is_empty() {
+            return Err(Error::InvalidOption("MCP server name cannot be empty"));
+        }
+        let reply = self
+            .control()
+            .request(Request::SetMcpPermissionModeOverride { server_name, mode })
+            .await?;
+        match reply.get("warning") {
+            None | Some(Value::Null) if reply.is_null() || reply.is_object() => Ok(None),
+            Some(Value::String(warning)) => Ok(Some(ControlError(warning.clone()))),
+            _ => Err(Error::Protocol("invalid MCP permission override response")),
+        }
+    }
+
+    /// Return the latest task snapshot observed on this connection without
+    /// consuming messages or changing foreground execution.
+    pub fn list_background_tasks(&self) -> Vec<crate::BackgroundTask> {
+        self.control().tasks.borrow().clone()
+    }
+
+    /// Move a foreground tool call (or all eligible calls) into the background.
+    /// An unscoped acknowledgment from the CLI carries no per-tool outcome.
+    pub async fn background_tasks(&self, tool_use_id: Option<&str>) -> Result<bool> {
+        if tool_use_id.is_some_and(|id| id.trim().is_empty()) {
+            return Err(Error::InvalidOption("tool use ID cannot be empty"));
+        }
+        let reply = self
+            .control()
+            .request(Request::BackgroundTasks { tool_use_id })
+            .await?;
+        match reply.get("backgrounded") {
+            Some(Value::Bool(backgrounded)) => Ok(*backgrounded),
+            None if tool_use_id.is_none() && (reply.is_null() || reply.is_object()) => Ok(true),
+            _ => Err(Error::Protocol("invalid background_tasks response")),
+        }
     }
 }

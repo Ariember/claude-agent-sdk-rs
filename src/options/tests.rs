@@ -281,3 +281,57 @@ fn file_checkpointing_survives_env_clear_and_always_replays_prompts() {
         assert!(env(&opts).is_none());
     }
 }
+
+#[test]
+fn resume_guards_and_extra_flags_do_not_override_protocol() {
+    let a = "11111111-2222-3333-4444-555555555555";
+    let b = "91111111-2222-3333-4444-555555555555";
+    let base = ClaudeOptions::builder().resume("saved");
+    invalid(ClaudeOptions::builder().resume_session_at(a));
+    invalid(base.clone().resume_drops_turn(b));
+    invalid(base.clone().resume_session_at("bad"));
+    invalid(base.clone().resume_session_at(a).resume_drops_turn("bad"));
+    invalid(base.clone().max_message_bytes(0));
+    invalid(
+        base.clone()
+            .wait_for_background_agents(true)
+            .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "0"),
+    );
+    for flag in [
+        "--input-format=secret",
+        "--settings=secret",
+        "--bare",
+        "positional",
+        "--bad flag",
+    ] {
+        invalid(base.clone().extra_args([flag]));
+    }
+    let options = checked(
+        base.resume_session_at(a)
+            .resume_drops_turn(b)
+            .extra_args(["--future", "--future-value=--bare"]),
+    );
+    let args = options.args();
+    assert!(args.contains(&format!("--resume-session-at={a}")));
+    assert!(args.contains(&format!("--resume-drops-turn={b}")));
+    assert!(args.ends_with(&["--future".into(), "--future-value=--bare".into()]));
+}
+
+#[test]
+fn startup_mcp_credentials_stay_off_argv() {
+    let server = crate::McpServerConfig::Http {
+        url: "https://example.invalid".into(),
+        headers: BTreeMap::from([("X-Demo".into(), "secret".into())]),
+    };
+    let base = ClaudeOptions::builder().external_mcp_server("docs", server);
+    invalid(base.clone().mcp_server("docs", |_| async { Ok(None) }));
+    invalid(base.clone().mcp_config_file("--bare"));
+    let mut opts = checked(base.mcp_config_file("local.json"));
+    let file = opts.prepare_mcp().unwrap().unwrap();
+    assert!(!opts.args().iter().any(|s| s.contains("secret")));
+    let config: Value = serde_json::from_reader(file.reopen().unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["docs"]["headers"]["X-Demo"], "secret");
+    let path = file.path().to_owned();
+    drop(file);
+    assert!(!path.exists());
+}

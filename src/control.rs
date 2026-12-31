@@ -14,19 +14,19 @@ use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    process::ChildStdout,
     sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
     time::{Instant, timeout_at},
 };
 
 use crate::{
-    ClaudeOptions, ControlError, Error, HookRequest, Message, PermissionMode, Result,
-    ToolPermissionRequest, UserContent,
+    ClaudeOptions, ControlError, Error, HookRequest, McpPermissionMode, Message, PermissionMode,
+    Result, ToolPermissionRequest, UserMessage,
     error::deadline,
     options::Handlers,
     sessions::SessionMirror,
-    transport::{Frames, Transport, Writer},
+    tasks::{Output, TaskTracker},
+    transport::{FrameReader, Transport, Writer},
 };
 
 #[derive(Serialize)]
@@ -45,6 +45,19 @@ pub(crate) enum Request<'a> {
         model: Option<&'a str>,
     },
     McpStatus,
+    GetSettings,
+    ApplyFlagSettings {
+        settings: &'a Value,
+    },
+    BackgroundTasks {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<&'a str>,
+    },
+    SetMcpPermissionModeOverride {
+        #[serde(rename = "serverName")]
+        server_name: &'a str,
+        mode: Option<McpPermissionMode>,
+    },
     McpSetServers {
         servers: BTreeMap<String, Value>,
     },
@@ -78,6 +91,10 @@ impl Request<'_> {
             Self::SetPermissionMode { .. } => "set_permission_mode",
             Self::SetModel { .. } => "set_model",
             Self::McpStatus => "mcp_status",
+            Self::GetSettings => "get_settings",
+            Self::ApplyFlagSettings { .. } => "apply_flag_settings",
+            Self::BackgroundTasks { .. } => "background_tasks",
+            Self::SetMcpPermissionModeOverride { .. } => "set_mcp_permission_mode_override",
             Self::McpSetServers { .. } => "mcp_set_servers",
             Self::McpReconnect { .. } => "mcp_reconnect",
             Self::McpToggle { .. } => "mcp_toggle",
@@ -278,9 +295,9 @@ fn request_id(frame: &Value) -> Result<&str> {
 /// A second application frame stops pipe reads until the consumer catches up.
 /// The absolute deadline survives cancellation of flush() by select!.
 struct Delivery {
-    sender: mpsc::Sender<Message>,
+    sender: mpsc::Sender<Output>,
     timeout: Option<Duration>,
-    waiting: Option<(Message, Instant)>,
+    waiting: Option<(Output, Instant)>,
 }
 
 impl Delivery {
@@ -299,7 +316,7 @@ impl Delivery {
         Ok(())
     }
 
-    async fn push(&mut self, message: Message) -> Result<()> {
+    async fn push(&mut self, message: Output) -> Result<()> {
         self.flush().await?;
         match self.sender.try_send(message) {
             Ok(()) => Ok(()),
@@ -318,6 +335,7 @@ impl Delivery {
 }
 
 struct Router {
+    tasks: TaskTracker,
     pending: Arc<Replies>,
     handlers: watch::Receiver<Arc<Handlers>>,
     messages: Delivery,
@@ -326,7 +344,7 @@ struct Router {
 }
 
 impl Router {
-    async fn run(mut self, mut frames: Frames<ChildStdout>, writer: Writer) -> Result<()> {
+    async fn run(mut self, mut frames: FrameReader, writer: Writer) -> Result<()> {
         // Callbacks can wait on other SDK requests, including interrupt. The
         // stdout reader must never await a callback or a blocked stdin write.
         let mut jobs = JoinSet::<(String, Result<()>)>::new();
@@ -406,12 +424,15 @@ impl Router {
                 Some(_) => {
                     let message = Message::try_from(frame)
                         .map_err(|_| Error::Protocol("malformed message payload"))?;
-                    if message.is_result()
+                    let output = self.tasks.track(message)?;
+                    if (output.complete || output.message.is_result())
                         && let Some(mirror) = &mut self.mirror
                     {
                         mirror.flush().await?;
                     }
-                    self.messages.push(message).await?;
+                    if !output.hidden || output.complete {
+                        self.messages.push(output).await?;
+                    }
                 }
                 None => return Err(Error::Protocol("expected a frame with a string type")),
             }
@@ -420,6 +441,9 @@ impl Router {
 }
 
 pub(crate) struct Control {
+    pub tasks: watch::Receiver<Vec<crate::BackgroundTask>>,
+    verbatim_prompts: bool,
+    _mcp_file: Option<tempfile::NamedTempFile>,
     pub transport: Transport,
     pub handlers: watch::Sender<Arc<Handlers>>,
     pub mcp_update: tokio::sync::Mutex<()>,
@@ -431,8 +455,9 @@ pub(crate) struct Control {
 impl Control {
     pub async fn connect(
         mut options: ClaudeOptions,
-    ) -> Result<(Self, mpsc::Receiver<Message>, Value)> {
+    ) -> Result<(Self, mpsc::Receiver<Output>, Value)> {
         options.validate()?;
+        let mcp_file = options.prepare_mcp()?;
         let mirror = SessionMirror::prepare(&mut options).await?;
         let (messages, rx) = mpsc::channel(options.message_capacity);
         let pending = Arc::new(Replies::default());
@@ -442,7 +467,9 @@ impl Control {
             agents: &options.extensions.agents,
         };
         let (handlers, routes) = watch::channel(Arc::new(options.handlers.clone()));
+        let (tracker, tasks) = TaskTracker::new(options.wait);
         let router = Router {
+            tasks: tracker,
             mirror,
             pending: pending.clone(),
             handlers: routes,
@@ -455,6 +482,9 @@ impl Control {
         };
         let transport = Transport::spawn(&options, |frames, writer| router.run(frames, writer))?;
         let control = Self {
+            tasks,
+            verbatim_prompts: options.verbatim_prompts,
+            _mcp_file: mcp_file,
             transport,
             handlers,
             mcp_update: tokio::sync::Mutex::new(()),
@@ -502,13 +532,19 @@ impl Control {
         .await
     }
 
-    pub async fn send_user(&self, content: UserContent, session_id: &str) -> Result<()> {
-        let frame = json!({
-            "type":"user",
-            "session_id":session_id,
-            "message": {"role":"user", "content":content},
-            "parent_tool_use_id":null,
-        });
+    pub async fn send_user(&self, mut message: UserMessage) -> Result<()> {
+        if message.message.role != "user" || message.parent_tool_use_id.is_some() {
+            return Err(Error::InvalidOption("expected a top-level user prompt"));
+        }
+        if self.verbatim_prompts {
+            message
+                .extra
+                .insert("client_composed".into(), Value::Bool(true));
+        }
+        message.session_id.get_or_insert_with(|| "default".into());
+        let mut frame = serde_json::to_value(message)?;
+        frame["type"] = json!("user");
+        frame["parent_tool_use_id"] = Value::Null;
         deadline("send_message", self.timeout, self.transport.send(&frame)).await
     }
 }

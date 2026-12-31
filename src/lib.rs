@@ -11,11 +11,14 @@ mod message;
 mod options;
 mod runtime;
 mod sessions;
+mod tasks;
 mod transport;
 
 pub use agents::*;
 pub use callbacks::*;
-pub use client::{ClaudeClient, MessageStream, query};
+pub use client::{
+    ClaudeClient, MessageStream, PrewarmedClient, QueryInput, prewarm, query, query_stream,
+};
 pub use error::{ControlError, Error, Result};
 pub use mcp::{McpContent, McpServer, McpToolResult};
 pub use message::*;
@@ -24,8 +27,10 @@ pub use options::{
     SandboxNetworkConfig, SandboxRipgrep, SandboxSettings, SettingSource, ThinkingConfig,
     ThinkingDisplay,
 };
-pub use runtime::{McpServerConfig, McpServerStatus, McpSetServersResult, RewindFilesResult};
+pub use runtime::*;
 pub use sessions::*;
+pub use tasks::BackgroundTask;
+pub use transport::CustomTransport;
 
 // Do not resolve URLs or file paths, even if another crate enables jsonschema's
 // network features. Validation errors can contain schema literals or input.

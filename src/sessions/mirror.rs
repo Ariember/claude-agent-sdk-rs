@@ -3,28 +3,34 @@
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
-    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
-use futures_util::{FutureExt, future::BoxFuture};
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{ExternalSessionStore, SessionKey, parse_strict_uuid, paths_match, session_not_found};
-use crate::{ClaudeOptions, Error, Result, error::deadline};
+use super::{
+    ExternalSessionStore, SessionAppendBatch, SessionKey, agent_filename, external::call_store,
+    parse_strict_uuid, paths_match, session_not_found,
+};
+use crate::{ClaudeOptions, Error, Result};
 
-/// One append in flight at a time. Polling the same future after a select!
-/// cancellation preserves both the write and its deadline. A result or EOF
-/// acts as a barrier, so callers can resume as soon as they see the result.
+const MAX_QUEUED_BATCHES: usize = 64;
+
+/// One write in flight at a time, coalescing queued frames into a batch when
+/// the backend is busy. Polling the same future after a select! cancellation
+/// preserves both the write and its deadline. A result or EOF acts as a
+/// barrier, so callers can resume as soon as they see the result.
 pub(crate) struct SessionMirror {
     store: Arc<dyn ExternalSessionStore>,
     project_dir: PathBuf,
     project_key: String,
     timeout: Duration,
     pending: Option<BoxFuture<'static, Result<()>>>,
+    queued: Vec<SessionAppendBatch>,
 }
 
 #[derive(Deserialize)]
@@ -32,20 +38,6 @@ pub(crate) struct SessionMirror {
 struct Batch {
     file_path: PathBuf,
     entries: Vec<Value>,
-}
-
-async fn store_call<T>(
-    operation: &'static str,
-    timeout: Duration,
-    call: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    deadline(operation, timeout, async {
-        match AssertUnwindSafe(call).catch_unwind().await {
-            Ok(Ok(value)) => Ok(value),
-            _ => Err(Error::SessionStore { operation }),
-        }
-    })
-    .await
 }
 
 impl SessionMirror {
@@ -57,7 +49,7 @@ impl SessionMirror {
         let project_key = SessionKey::project_key(cwd)?;
         let timeout = options.request_timeout;
         if options.continue_conversation {
-            let sessions = store_call("list_sessions", timeout, async {
+            let sessions = call_store("list_sessions", Some(timeout), async {
                 store.list_sessions(&project_key).await
             })
             .await?;
@@ -74,12 +66,12 @@ impl SessionMirror {
             let project = temp.path().join("projects").join(&project_key);
             let root = project.join(&key.session_id);
             let mut transcripts = Vec::new();
-            let main = store_call("load", timeout, async { store.load(&key).await })
+            let main = call_store("load", Some(timeout), async { store.load(&key).await })
                 .await?
                 .filter(|rows| !rows.is_empty())
                 .ok_or_else(session_not_found)?;
             transcripts.push((root.with_extension("jsonl"), main));
-            let subkeys = store_call("list_subkeys", timeout, async {
+            let subkeys = call_store("list_subkeys", Some(timeout), async {
                 store.list_subkeys(&key).await
             })
             .await?;
@@ -90,9 +82,10 @@ impl SessionMirror {
                     subpath: Some(subpath),
                     ..key.clone()
                 };
-                let entries = store_call("load", timeout, async { store.load(&subkey).await })
-                    .await?
-                    .ok_or_else(session_not_found)?;
+                let entries =
+                    call_store("load", Some(timeout), async { store.load(&subkey).await })
+                        .await?
+                        .ok_or_else(session_not_found)?;
                 transcripts.push((file, entries));
             }
             let temp = tokio::task::spawn_blocking(move || {
@@ -121,38 +114,72 @@ impl SessionMirror {
             project_key,
             timeout,
             pending: None,
+            queued: Vec::new(),
         }))
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || !self.queued.is_empty()
     }
 
     pub async fn flush(&mut self) -> Result<()> {
-        if let Some(pending) = &mut self.pending {
-            pending.await?;
-            self.pending = None;
+        loop {
+            if let Some(pending) = &mut self.pending {
+                let result = pending.await;
+                self.pending = None;
+                if let Err(err) = result {
+                    self.queued.clear();
+                    return Err(err);
+                }
+            }
+            if !self.start_queued() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub async fn enqueue(&mut self, frame: Value) -> Result<()> {
-        self.flush().await?;
         let Batch { file_path, entries } = serde_json::from_value(frame)
             .map_err(|_| Error::Protocol("malformed transcript mirror frame"))?;
         let key = self.parse_key(&file_path)?;
         if !entries.iter().all(Value::is_object) {
             return Err(Error::Protocol("invalid transcript mirror entries"));
         }
+        if self.queued.len() >= MAX_QUEUED_BATCHES {
+            self.flush().await?;
+        }
+        // Count frames even when a slow backend receives only one key.
+        self.queued.push(SessionAppendBatch { key, entries });
+        if self.pending.is_none() {
+            self.start_queued();
+        }
+        Ok(())
+    }
+
+    fn start_queued(&mut self) -> bool {
+        if self.queued.is_empty() {
+            return false;
+        }
         let store = self.store.clone();
         let timeout = self.timeout;
-        self.pending = Some(Box::pin(async move {
-            store_call("append", timeout, async {
-                store.append(&key, &entries).await
-            })
-            .await
-        }));
-        Ok(())
+        if self.queued.len() == 1 {
+            let batch = self.queued.pop().expect("single queued batch");
+            self.pending = Some(Box::pin(async move {
+                call_store("append", Some(timeout), async {
+                    store.append(&batch.key, &batch.entries).await
+                })
+                .await
+            }));
+        } else {
+            let batches = std::mem::take(&mut self.queued);
+            self.pending = Some(Box::pin(async move {
+                call_store("append_batch", Some(timeout), async {
+                    store.append_batch(&batches).await
+                })
+                .await
+            }));
+        }
+        true
     }
 
     fn parse_key(&self, path: &Path) -> Result<SessionKey> {
@@ -190,17 +217,6 @@ impl SessionMirror {
             subpath,
         })
     }
-}
-
-// Never use subpaths supplied by storage as arbitrary local file paths.
-fn agent_filename(subpath: &str) -> Result<&str> {
-    let name = subpath.strip_prefix("subagents/").filter(|s| {
-        s.starts_with("agent-")
-            && s.len() > 6
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    });
-    name.ok_or(Error::Protocol("invalid stored subagent path"))
 }
 
 fn config_directory(options: &ClaudeOptions) -> Result<PathBuf> {

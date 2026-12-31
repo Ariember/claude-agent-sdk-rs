@@ -46,6 +46,32 @@ async fn runtime_frames_are_checked_and_diagnostics_are_redacted() -> TestResult
         client.toggle_mcp_server(" ", true).await,
         Err(Error::InvalidOption(_))
     ));
+    assert_eq!(
+        client.get_settings().await?["effective"]["effortLevel"],
+        "low"
+    );
+    assert!(matches!(
+        client.apply_flag_settings(json!([])).await,
+        Err(Error::InvalidOption(_))
+    ));
+    client
+        .apply_flag_settings(json!({"effortLevel":"high"}))
+        .await?;
+    let warning = client
+        .set_mcp_permission_mode_override(
+            "payments",
+            Some(claude_agent_sdk::McpPermissionMode::Default),
+        )
+        .await?;
+    assert_eq!(warning.unwrap().message(), "unknown server");
+    assert!(
+        client
+            .set_mcp_permission_mode_override("payments", None)
+            .await?
+            .is_none()
+    );
+    assert!(!client.background_tasks(Some("tool-1")).await?);
+    assert!(client.background_tasks(None).await?);
     let servers = client.get_mcp_status().await?;
     assert_eq!(servers[0].status, "failed");
     assert_eq!(
@@ -182,29 +208,7 @@ async fn server_changes_handle_early_callbacks_partial_failure_rejection_and_can
 #[ignore = "requires the native Claude CLI, runs a local stdio MCP server without a prompt"]
 async fn reconnect_stdio_server() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut options = ClaudeOptions::builder()
-        .env_clear()
-        .cwd(dir.path())
-        .env("HOME", dir.path())
-        .env("USERPROFILE", dir.path())
-        .env("CLAUDE_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .strict_mcp_config(true)
-        .no_session_persistence(true)
-        .request_timeout(Duration::from_secs(20));
-    for key in [
-        "SystemRoot",
-        "ComSpec",
-        "PATH",
-        "ProgramFiles",
-        "TMP",
-        "TEMP",
-        "TMPDIR",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            options = options.env(key, value);
-        }
-    }
+    let options = local_cli(&dir);
     let client = ClaudeClient::connect(options.build()).await?;
     let server = McpServerConfig::Stdio {
         command: env!("CARGO_BIN_EXE_mock-claude").into(),
@@ -229,6 +233,98 @@ async fn reconnect_stdio_server() -> TestResult {
     let removed = client.set_mcp_servers(BTreeMap::new()).await?;
     assert_eq!(removed.removed, ["fixture"]);
     assert!(client.get_mcp_status().await?.is_empty());
+    client.close().await?;
+    Ok(())
+}
+
+fn local_cli(dir: &tempfile::TempDir) -> claude_agent_sdk::ClaudeOptionsBuilder {
+    let mut options = ClaudeOptions::builder()
+        .env_clear()
+        .cwd(dir.path())
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("CLAUDE_CONFIG_DIR", dir.path().join("config"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .strict_mcp_config(true)
+        .no_session_persistence(true)
+        .request_timeout(Duration::from_secs(20));
+    for key in [
+        "SystemRoot",
+        "ComSpec",
+        "PATH",
+        "ProgramFiles",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            options = options.env(key, value);
+        }
+    }
+    options
+}
+
+#[tokio::test]
+#[ignore = "requires the installed CLI and uses only local stdio fixtures"]
+async fn prewarm_with_startup_servers_and_live_settings() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("mcp config.json");
+    let mock = env!("CARGO_BIN_EXE_mock-claude");
+    std::fs::write(
+        &config,
+        json!({"mcpServers":{"file":{"command":mock,"args":["--mcp-stdio"]}}}).to_string(),
+    )?;
+    let options = local_cli(&dir)
+        .mcp_config_file(config)
+        .external_mcp_server(
+            "external",
+            McpServerConfig::Stdio {
+                command: mock.into(),
+                args: vec!["--mcp-stdio".into()],
+                env: BTreeMap::new(),
+            },
+        )
+        .sdk_mcp_server(McpServer::new("sdk", "1")?)
+        .build();
+    let warm = claude_agent_sdk::prewarm(options).await?;
+    let pid = warm.process_id();
+    let client = warm.into_client();
+    assert_eq!(pid, client.process_id());
+    client
+        .apply_flag_settings(json!({"effortLevel":"high"}))
+        .await?;
+    assert_eq!(
+        client.get_settings().await?["effective"]["effortLevel"],
+        "high"
+    );
+    // initialize acknowledges startup before external stdio handshakes finish.
+    let servers = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let servers = client.get_mcp_status().await?;
+            if !servers.iter().any(|server| server.status == "pending") {
+                return Ok::<_, Error>(servers);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    for name in ["external", "file", "sdk"] {
+        assert!(
+            servers
+                .iter()
+                .any(|s| s.name == name && s.status == "connected"),
+            "{servers:?}"
+        );
+    }
+    assert!(
+        client
+            .set_mcp_permission_mode_override(
+                "external",
+                Some(claude_agent_sdk::McpPermissionMode::Default)
+            )
+            .await?
+            .is_none()
+    );
     client.close().await?;
     Ok(())
 }

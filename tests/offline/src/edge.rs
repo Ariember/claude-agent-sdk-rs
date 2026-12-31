@@ -110,6 +110,106 @@ pub fn run() -> bool {
             }
             while read_frame(&mut input).is_some() {}
         }
+        "permissions-update" => {
+            read_frame(&mut input).unwrap();
+            for id in ["persist", "invalid"] {
+                super::send_control_request(
+                    &mut output,
+                    id,
+                    json!({
+                        "subtype":"can_use_tool", "tool_name":"Read", "input":{"path":"README.md"}, "tool_use_id":id
+                    }),
+                );
+                if id == "persist" {
+                    assert_eq!(
+                        super::expect_control_response(&mut input, id),
+                        json!({
+                            "behavior":"allow", "updatedInput":{"path":"README.md"},
+                            "updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Read","ruleContent":"README.md"}],"behavior":"allow","destination":"localSettings"}]
+                        })
+                    );
+                } else {
+                    let reply = read_frame(&mut input).unwrap();
+                    assert_eq!(reply["response"]["subtype"], "error");
+                    assert_eq!(reply["response"]["request_id"], id);
+                    assert_eq!(
+                        reply["response"]["error"],
+                        "permission rule update must include at least one rule"
+                    );
+                }
+            }
+            write_frame(
+                &mut output,
+                &json!({"type":"result","subtype":"success","session_id":"mock","is_error":false,"result":"permissions-ok"}),
+            );
+        }
+        "burst" => {
+            for count in [64, 1] {
+                let mut ids = Vec::new();
+                for _ in 0..count {
+                    ids.push(read_frame(&mut input).unwrap()["uuid"].take());
+                }
+                write_frame(
+                    &mut output,
+                    &json!({
+                        "type":"result","subtype":"success","session_id":"mock","is_error":false,
+                        "user_message_uuids":ids, "result":count.to_string()
+                    }),
+                );
+            }
+            assert!(read_frame(&mut input).is_none());
+        }
+        "batch" => {
+            let a = read_frame(&mut input).unwrap();
+            let b = read_frame(&mut input).unwrap();
+            assert_eq!(a["uuid"], "known");
+            assert_eq!(a["client_composed"], true);
+            assert_eq!(b["client_composed"], true);
+            assert_eq!(b["message"]["content"], "@file");
+            assert!(b["uuid"].as_str().is_some_and(|id| !id.is_empty()));
+            write_frame(
+                &mut output,
+                &json!({
+                    "type":"result","subtype":"success","session_id":"mock","is_error":false,
+                    "user_message_uuids":[a["uuid"], b["uuid"]],"result":"combined"
+                }),
+            );
+            assert!(read_frame(&mut input).is_none());
+        }
+        "background" => {
+            assert_eq!(
+                env::var("CLAUDE_CODE_SDK_READS_SESSION_STATE").unwrap(),
+                "1"
+            );
+            let user = read_frame(&mut input).unwrap();
+            for event in [
+                json!({"type":"system","subtype":"session_state_changed","sdk_host_only":true,"state":"running"}),
+                json!({"type":"system","subtype":"task_started","task_id":"a","task_type":"local_agent","description":"a"}),
+                json!({"type":"system","subtype":"task_started","task_id":"b","task_type":"local_workflow","description":"b"}),
+                json!({"type":"result","subtype":"success","session_id":"mock","is_error":false,"result":"first","user_message_uuid":user["uuid"]}),
+            ] {
+                write_frame(&mut output, &event);
+            }
+            super::send_control_request(
+                &mut output,
+                "after",
+                json!({"subtype":"can_use_tool","tool_name":"Read","input":{}}),
+            );
+            assert_eq!(
+                super::expect_control_response(&mut input, "after")["behavior"],
+                "allow"
+            );
+            for event in [
+                json!({"type":"system","subtype":"task_notification","task_id":"a","status":"completed","summary":"done","output_file":"a"}),
+                json!({"type":"system","subtype":"task_updated","task_id":"b","patch":{"status":"killed"}}),
+                json!({"type":"system","subtype":"init"}),
+                json!({"type":"system","subtype":"session_state_changed","sdk_host_only":true,"state":"idle"}),
+                json!({"type":"result","subtype":"success","session_id":"mock","is_error":false,"origin":{"kind":"task-notification"},"result":"follow-up"}),
+            ] {
+                write_frame(&mut output, &event);
+            }
+            assert!(read_frame(&mut input).is_none());
+        }
         "agents" => {
             let agent = env::args()
                 .find_map(|s| s.strip_prefix("--agent=").map(str::to_owned))

@@ -1,16 +1,17 @@
-//! Subprocess ownership, NDJSON framing and shutdown. Only the writer owns stdin.
+//! Subprocess ownership, pluggable I/O, NDJSON framing and shutdown.
 
 use std::{
     env, io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, Split},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, Command},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep_until},
@@ -20,6 +21,36 @@ use crate::{ClaudeOptions, Error, Result, error::deadline, options::StderrCallba
 
 #[cfg(windows)]
 mod windows;
+
+type Input = Box<dyn AsyncRead + Unpin + Send>;
+type Output = Box<dyn AsyncWrite + Unpin + Send>;
+type Factory = dyn Fn(Vec<String>) -> Result<(Input, Output)> + Send + Sync;
+pub(crate) type FrameReader = Frames<Input>;
+
+/// A reusable factory for connections to a Claude stream-json endpoint.
+/// The SDK handles the initialize exchange, framing, routing and shutdown.
+/// No local child is started. The provider owns any remote process lifecycle.
+#[derive(Clone)]
+pub struct CustomTransport(Arc<Factory>);
+
+impl CustomTransport {
+    /// Supply a nonblocking factory returning a fresh reader and writer for
+    /// each connection. The arguments are the CLI flags before OS-specific
+    /// processing and may contain private data. Do not log them.
+    ///
+    /// For a duplex stream use `tokio::io::split`. The peer must finish its
+    /// output after the SDK shuts down the writer, within the shutdown timeout.
+    pub fn new<R, W>(open: impl Fn(Vec<String>) -> Result<(R, W)> + Send + Sync + 'static) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self(Arc::new(move |args| {
+            let (reader, writer) = open(args)?;
+            Ok((Box::new(reader), Box::new(writer)))
+        }))
+    }
+}
 
 fn executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
@@ -95,21 +126,71 @@ fn discover(options: &ClaudeOptions) -> Result<PathBuf> {
     Err(Error::CliNotFound(name.to_owned()))
 }
 
-pub(crate) struct Frames<R>(Split<BufReader<R>>);
+pub(crate) struct Frames<R> {
+    input: BufReader<R>,
+    line: Vec<u8>,
+    limit: Option<usize>,
+}
 
 impl<R: AsyncRead + Unpin> Frames<R> {
-    fn new(input: R) -> Self {
-        // Split grows its buffer and preserves partial reads across select! cancellation.
-        Self(BufReader::new(input).split(b'\n'))
+    fn new(input: R, limit: Option<usize>) -> Self {
+        Self {
+            input: BufReader::new(input),
+            line: Vec::new(),
+            limit,
+        }
     }
 
     pub async fn next(&mut self) -> Result<Option<Value>> {
-        while let Some(line) = self.0.next_segment().await? {
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Some(serde_json::from_slice(&line)?));
+        // Keep partial lines on self so select! can cancel next() safely.
+        loop {
+            let buf = self.input.fill_buf().await?;
+            let eof = buf.is_empty();
+            let end = buf.iter().position(|&b| b == b'\n');
+            let chunk = &buf[..end.unwrap_or(buf.len())];
+            // A CR may be the first half of a CRLF split across reads.
+            let cr = !eof && chunk.last().or(self.line.last()) == Some(&b'\r');
+            if let Some(limit) = self.limit
+                && self.line.len() + chunk.len() - usize::from(cr) > limit
+            {
+                return Err(Error::MessageTooLarge { limit });
+            }
+            self.line.extend_from_slice(chunk);
+            let consumed = chunk.len() + usize::from(end.is_some());
+            self.input.consume(consumed);
+            if !eof && end.is_none() {
+                continue;
+            }
+            if !self.line.iter().all(u8::is_ascii_whitespace) {
+                let frame = serde_json::from_slice(&self.line)?;
+                self.line.clear();
+                return Ok(Some(frame));
+            }
+            self.line.clear();
+            if eof {
+                return Ok(None);
             }
         }
-        Ok(None)
+    }
+}
+
+// Fail during serialization, before allocating or queueing an oversized frame.
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -119,14 +200,32 @@ struct Write {
 }
 
 #[derive(Clone)]
-pub(crate) struct Writer(mpsc::Sender<Write>);
+pub(crate) struct Writer {
+    queue: mpsc::Sender<Write>,
+    limit: Option<usize>,
+}
 
 impl Writer {
     pub async fn send(&self, value: &Value) -> Result<()> {
-        let mut frame = serde_json::to_vec(value)?;
+        let mut frame = if let Some(limit) = self.limit {
+            let mut buf = LimitedBuffer {
+                bytes: Vec::new(),
+                limit,
+            };
+            serde_json::to_writer(&mut buf, value).map_err(|error| {
+                if error.io_error_kind() == Some(io::ErrorKind::WriteZero) {
+                    Error::MessageTooLarge { limit }
+                } else {
+                    error.into()
+                }
+            })?;
+            buf.bytes
+        } else {
+            serde_json::to_vec(value)?
+        };
         frame.push(b'\n');
         let (ack, flushed) = oneshot::channel();
-        self.0
+        self.queue
             .send(Write { frame, ack })
             .await
             .map_err(|_| Error::Closed)?;
@@ -135,7 +234,7 @@ impl Writer {
 }
 
 async fn write_loop(
-    mut stdin: ChildStdin,
+    mut stdin: Output,
     mut queue: mpsc::Receiver<Write>,
     mut finish: oneshot::Receiver<()>,
 ) -> Result<Pipe> {
@@ -184,6 +283,13 @@ enum Pipe {
     Stderr,
 }
 
+struct Cli {
+    child: Child,
+    program: PathBuf,
+    #[cfg(windows)]
+    _temp_files: Vec<tempfile::TempPath>,
+}
+
 /// The last owner dropping the shutdown sender wakes the supervisor even when
 /// a pipe is blocked. Worker tasks never hold a strong reference to this handle.
 pub(crate) struct Transport {
@@ -194,11 +300,7 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub fn spawn<F, Fut>(options: &ClaudeOptions, read: F) -> Result<Self>
-    where
-        F: FnOnce(Frames<ChildStdout>, Writer) -> Fut,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
+    fn start_cli(options: &ClaudeOptions) -> Result<Cli> {
         let path = discover(options)?;
         let args = options.args();
         #[cfg(windows)]
@@ -232,38 +334,54 @@ impl Transport {
             };
         }
 
-        let mut child = command.spawn().map_err(|source| Error::Spawn {
+        let child = command.spawn().map_err(|source| Error::Spawn {
             path: program.clone(),
             source: source.into(),
         })?;
-        let pid = child.id().ok_or(Error::Closed)?;
-        let stdin = child.stdin.take().ok_or(Error::Closed)?;
-        let stdout = child.stdout.take().ok_or(Error::Closed)?;
-        let stderr = child.stderr.take().ok_or(Error::Closed)?;
+        Ok(Cli {
+            child,
+            program,
+            #[cfg(windows)]
+            _temp_files: temp_files,
+        })
+    }
+
+    pub fn spawn<F, Fut>(options: &ClaudeOptions, read: F) -> Result<Self>
+    where
+        F: FnOnce(FrameReader, Writer) -> Fut,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut workers = JoinSet::new();
+        let (stdout, stdin, pid, cli): (Input, Output, _, _) =
+            if let Some(custom) = &options.custom_transport {
+                let (input, output) = (custom.0)(options.args())?;
+                (input, output, 0, None)
+            } else {
+                let mut cli = Self::start_cli(options)?;
+                let child = &mut cli.child;
+                let pid = child.id().ok_or(Error::Closed)?;
+                let stdin = child.stdin.take().ok_or(Error::Closed)?;
+                let stdout = child.stdout.take().ok_or(Error::Closed)?;
+                let stderr = child.stderr.take().ok_or(Error::Closed)?;
+                workers.spawn(read_stderr(stderr, options.stderr.clone()));
+                (Box::new(stdout), Box::new(stdin), pid, Some(cli))
+            };
         let (tx, queue) = mpsc::channel(32);
-        let writer = Writer(tx);
+        let limit = options.max_message_bytes;
+        let writer = Writer { queue: tx, limit };
         let (shutdown, stop) = watch::channel(false);
         let (finished, status) = watch::channel(None);
         let (finish, eof) = oneshot::channel();
-        let mut workers = JoinSet::new();
         workers.spawn(write_loop(stdin, queue, eof));
-        workers.spawn(read_stderr(stderr, options.stderr.clone()));
-        let reader = read(Frames::new(stdout), writer.clone());
+        let reader = read(Frames::new(stdout, limit), writer.clone());
         workers.spawn(async move { reader.await.map(|()| Pipe::Stdout) });
         let grace = options.shutdown_timeout;
         let restore_dir = options.restore_dir.clone();
         tokio::spawn(async move {
-            let outcome = supervise(
-                #[cfg(windows)]
-                temp_files,
-                child,
-                workers,
-                stop,
-                finish,
-                grace,
-                &program,
-            )
-            .await;
+            let outcome = match cli {
+                Some(cli) => supervise(cli, workers, stop, finish, grace).await,
+                None => supervise_custom(workers, stop, finish, grace).await,
+            };
             drop(restore_dir);
             finished.send_replace(Some(outcome));
         });
@@ -315,6 +433,34 @@ impl Transport {
     }
 }
 
+async fn drain(mut workers: JoinSet<Result<Pipe>>) -> Result<()> {
+    while let Some(joined) = workers.join_next().await {
+        joined.map_err(|_| Error::TaskFailed)??;
+    }
+    Ok(())
+}
+
+async fn supervise_custom(
+    mut workers: JoinSet<Result<Pipe>>,
+    mut stop: watch::Receiver<bool>,
+    finish: oneshot::Sender<()>,
+    grace: Duration,
+) -> Result<()> {
+    tokio::select! {
+        signal = stop.changed() => {
+            if signal.is_err() && !*stop.borrow() {
+                // Last handle dropped without close(). Abort both halves.
+                return Ok(());
+            }
+        }
+        Some(joined) = workers.join_next() => {
+            joined.map_err(|_| Error::TaskFailed)??;
+        }
+    }
+    let _ = finish.send(());
+    deadline("shutdown", grace, drain(workers)).await
+}
+
 async fn terminate(child: &mut Child, _path: &Path) -> Result<()> {
     #[cfg(windows)]
     if windows::is_batch(_path)
@@ -344,14 +490,14 @@ async fn terminate(child: &mut Child, _path: &Path) -> Result<()> {
 // Reap the process exactly once. On normal exit, drain the pipes before publishing
 // its status so a final result cannot race the exit notification.
 async fn supervise(
-    #[cfg(windows)] _temp_files: Vec<tempfile::TempPath>,
-    mut child: Child,
+    cli: Cli,
     mut workers: JoinSet<Result<Pipe>>,
     mut stop: watch::Receiver<bool>,
     finish: oneshot::Sender<()>,
     grace: Duration,
-    path: &Path,
 ) -> Result<()> {
+    let mut child = cli.child;
+    let path = cli.program.as_path();
     let mut finish = Some(finish);
     let mut until = Instant::now();
     let mut broken_pipe = None;
@@ -390,13 +536,7 @@ async fn supervise(
         }
     };
     drop(finish);
-    let drained = deadline("drain CLI pipes", grace, async {
-        while let Some(joined) = workers.join_next().await {
-            joined.map_err(|_| Error::TaskFailed)??;
-        }
-        Ok(())
-    })
-    .await;
+    let drained = deadline("drain CLI pipes", grace, drain(workers)).await;
     if !status.success() {
         return Err(Error::ProcessExited {
             code: status.code(),
@@ -415,15 +555,117 @@ mod tests {
 
     #[tokio::test]
     async fn frames_handle_crlf_blank_lines_and_unterminated_tail() {
-        let mut frames = Frames::new(&b" \r\n{\"n\":1}\r\n{\"n\":2}"[..]);
+        let mut frames = Frames::new(&b" \r\n{\"n\":1}\r\n{\"n\":2}"[..], None);
         assert_eq!(frames.next().await.unwrap(), Some(json!({"n":1})));
         assert_eq!(frames.next().await.unwrap(), Some(json!({"n":2})));
         assert_eq!(frames.next().await.unwrap(), None);
     }
 
     #[tokio::test]
+    async fn byte_limit_survives_cancelled_reads_and_split_crlf() {
+        use futures_util::FutureExt;
+
+        let (mut peer, input) = tokio::io::duplex(32);
+        let mut frames = Frames::new(input, Some(4));
+        peer.write_all("\"é\"\r".as_bytes()).await.unwrap();
+        assert!(frames.next().now_or_never().is_none());
+        peer.write_all(b"\n123").await.unwrap();
+        assert_eq!(frames.next().await.unwrap(), Some(json!("é")));
+        assert!(frames.next().now_or_never().is_none());
+        // Reject an oversize line immediately, even without a newline or EOF.
+        peer.write_all(b"45").await.unwrap();
+        assert!(matches!(
+            frames.next().now_or_never(),
+            Some(Err(Error::MessageTooLarge { limit: 4 }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_io_routes_initialization_and_rejects_large_writes_atomically() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transport = CustomTransport::new(move |args| {
+            assert!(args.iter().any(|arg| arg == "--model=demo"));
+            let (sdk, peer) = tokio::io::duplex(1024);
+            tx.send(peer).unwrap();
+            Ok(tokio::io::split(sdk))
+        });
+        let options = ClaudeOptions::builder()
+            .custom_transport(transport)
+            .max_message_bytes(512)
+            .model("demo")
+            .build();
+        let remote = async {
+            let (reader, mut writer) = tokio::io::split(rx.recv().await.unwrap());
+            let mut frames = Frames::new(reader, None);
+            let init = frames.next().await.unwrap().unwrap();
+            assert_eq!(init["request"]["subtype"], "initialize");
+            let response = json!({
+                "type": "control_response",
+                "response": {"subtype":"success", "request_id":init["request_id"], "response":{}}
+            });
+            writer
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+            let prompt = frames.next().await.unwrap().unwrap();
+            assert_eq!(prompt["message"]["content"], "ok");
+            writer
+                .write_all(b"{\"type\":\"system\",\"subtype\":\"ready\"}\n")
+                .await
+                .unwrap();
+            assert_eq!(frames.next().await.unwrap(), None);
+        };
+        let local = async {
+            let client = crate::ClaudeClient::connect(options).await.unwrap();
+            assert_eq!(client.process_id(), 0);
+            assert!(matches!(
+                client.send_message("é".repeat(256)).await,
+                Err(Error::MessageTooLarge { limit: 512 })
+            ));
+            client.send_message("ok").await.unwrap();
+            assert!(matches!(
+                client.next_message().await,
+                Some(Ok(crate::Message::System(m))) if m.subtype == "ready"
+            ));
+            client.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(remote, local)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_peer_that_does_not_close_times_out() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let transport = CustomTransport::new(move |_| {
+            let (sdk, peer) = tokio::io::duplex(32);
+            tx.send(peer).unwrap();
+            Ok(tokio::io::split(sdk))
+        });
+        let options = ClaudeOptions::builder()
+            .custom_transport(transport)
+            .shutdown_timeout(Duration::from_millis(10))
+            .build();
+        let connection = Transport::spawn(&options, |mut frames, _| async move {
+            frames.next().await.map(|_| ())
+        })
+        .unwrap();
+        let _peer = rx.recv().await.unwrap();
+        connection.begin_close();
+        assert!(matches!(
+            connection.finished().await,
+            Err(Error::Timeout {
+                operation: "shutdown",
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn malformed_json_is_not_echoed() {
-        let mut frames = Frames::new(&b"{\"private\":\"secret\",}\n"[..]);
+        let mut frames = Frames::new(&b"{\"private\":\"secret\",}\n"[..], None);
         let error = frames.next().await.unwrap_err();
         assert!(matches!(error, Error::Json { .. }));
         assert!(!format!("{error:?}").contains("secret"));

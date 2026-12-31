@@ -1,4 +1,6 @@
 mod extensions;
+mod launch;
+pub(crate) use launch::Wait;
 mod sandbox;
 
 pub use extensions::SettingSource;
@@ -118,6 +120,11 @@ pub(crate) struct Handlers {
 /// Intentionally does not implement Debug.
 #[derive(Clone)]
 pub struct ClaudeOptions {
+    pub(crate) custom_transport: Option<crate::CustomTransport>,
+    pub(crate) max_message_bytes: Option<usize>,
+    pub(crate) wait: launch::Wait,
+    pub(crate) verbatim_prompts: bool,
+    launch: launch::Launch,
     pub(crate) extensions: extensions::Extensions,
     pub(crate) cli_path: Option<PathBuf>,
     pub(crate) cwd: Option<PathBuf>,
@@ -162,6 +169,11 @@ pub struct ClaudeOptions {
 impl Default for ClaudeOptions {
     fn default() -> Self {
         Self {
+            custom_transport: None,
+            max_message_bytes: None,
+            wait: launch::Wait::FirstResult,
+            verbatim_prompts: false,
+            launch: launch::Launch::default(),
             extensions: extensions::Extensions::default(),
             cli_path: None,
             cwd: None,
@@ -239,6 +251,7 @@ impl ClaudeOptions {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.extensions.validate()?;
+        self.validate_launch()?;
         if self.session_store.is_some() {
             if self.no_session_persistence
                 || self.file_checkpointing
@@ -445,16 +458,7 @@ impl ClaudeOptions {
                 self.disallowed_tools.join(",")
             ));
         }
-        if !self.handlers.servers.is_empty() {
-            let servers: serde_json::Map<_, _> = self
-                .handlers
-                .servers
-                .keys()
-                .map(|name| (name.clone(), json!({"type":"sdk", "name":name})))
-                .collect();
-            args.push("--mcp-config".into());
-            args.push(json!({"mcpServers": servers}).to_string());
-        }
+        self.launch_args(&mut args);
         args
     }
 }
@@ -792,6 +796,7 @@ impl ClaudeOptionsBuilder {
     }
 
     pub fn build(mut self) -> ClaudeOptions {
+        self.configure_wait();
         if self.0.file_checkpointing && self.0.env_override(FILE_CHECKPOINTING_ENV).is_none() {
             self.0.set_env(
                 OsString::from(FILE_CHECKPOINTING_ENV),

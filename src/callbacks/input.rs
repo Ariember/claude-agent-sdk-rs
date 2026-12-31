@@ -5,6 +5,9 @@ use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::permissions::{
+    PermissionSuggestion, PermissionUpdate, parse_permission_suggestions, parse_permission_updates,
+};
 use crate::{Error, Result};
 
 /// Base fields shared across Claude Code hook input payloads.
@@ -306,6 +309,28 @@ pub struct PermissionRequestHookInput {
     pub agent_type: Option<String>,
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
+}
+
+impl PermissionRequestHookInput {
+    /// Parses `permission_suggestions` into typed [`PermissionSuggestion`] items.
+    ///
+    /// Returns an empty `Vec` when `permission_suggestions` is absent.
+    /// Known official update types validate strictly and fail with
+    /// [`Error::Protocol`] without leaking untrusted input.
+    /// Unrecognized suggestion types decode losslessly into
+    /// [`PermissionSuggestion::Unknown`].
+    pub fn typed_permission_suggestions(&self) -> Result<Vec<PermissionSuggestion>> {
+        parse_permission_suggestions(self.permission_suggestions.as_deref())
+    }
+
+    /// Parses every entry in `permission_suggestions` as a known [`PermissionUpdate`].
+    ///
+    /// Returns an empty `Vec` when `permission_suggestions` is absent.
+    /// Fails with [`Error::Protocol`] if any entry is malformed or has an
+    /// unrecognized `type`.
+    pub fn permission_updates(&self) -> Result<Vec<PermissionUpdate>> {
+        parse_permission_updates(self.permission_suggestions.as_deref())
+    }
 }
 
 /// Payload for `PermissionDenied` hooks.

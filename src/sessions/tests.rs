@@ -1370,3 +1370,446 @@ fn rename_and_tag_refuse_symlinks_and_report_io_failures() {
     ));
     assert_eq!(fs::read(&real_transcript).unwrap(), real_bytes);
 }
+
+#[test]
+fn local_subagents_list_and_reconstruct_sidechain_history_with_pagination() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&workdir).unwrap();
+    let norm = normalize_directory(&workdir).unwrap();
+    let proj = store.projects_dir().join(sanitize_path_str(&norm));
+
+    let mut main_user = user_entry(MSG_1, None, SID_A, "Main prompt");
+    main_user["cwd"] = json!(norm);
+    let mut main_sidechain = assistant_entry(MSG_2, Some(MSG_1), SID_A, "Leaked sidechain");
+    main_sidechain["isSidechain"] = json!(true);
+    write_jsonl(&proj, SID_A, &[main_user, main_sidechain]);
+
+    // No sibling directory yet -> empty subagent list and NotFound for specific agent.
+    assert!(
+        store
+            .list_subagents(SID_A, Some(&workdir))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "alpha", SessionQuery::default().directory(&workdir)),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound
+    ));
+
+    let subagents = proj.join(SID_A).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    // Ignored files must not show up in list_subagents.
+    fs::write(subagents.join("notes.txt"), "ignore\n").unwrap();
+    fs::write(subagents.join("agent-.jsonl"), "{}\n").unwrap();
+    fs::write(subagents.join("other.jsonl"), "{}\n").unwrap();
+    fs::create_dir_all(subagents.join("agent-dir.jsonl")).unwrap();
+
+    let sub_user = |uuid: &str, parent: Option<&str>, text: &str| {
+        json!({
+            "type": "user",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "sessionId": SID_A,
+            "isSidechain": true,
+            "teamName": "review",
+            "timestamp": "2026-03-15T10:05:00.000Z",
+            "message": { "role": "user", "content": text }
+        })
+    };
+    let sub_assistant = |uuid: &str, parent: Option<&str>, text: &str| {
+        json!({
+            "type": "assistant",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "sessionId": SID_A,
+            "isSidechain": true,
+            "teamName": "review",
+            "timestamp": "2026-03-15T10:05:05.000Z",
+            "message": { "role": "assistant", "content": [{"type": "text", "text": text}] }
+        })
+    };
+
+    // Subagent beta: sidechain messages with progress, meta, abandoned branch, and parallel tools.
+    let tool_1 = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    let tool_2 = "dddddddd-dddd-4ddd-8ddd-ddddddddddd2";
+    let res_1 = "dddddddd-dddd-4ddd-8ddd-ddddddddddd3";
+    let res_2 = "dddddddd-dddd-4ddd-8ddd-ddddddddddd4";
+    write_jsonl(
+        &subagents,
+        "agent-beta_1",
+        &[
+            sub_user(
+                MSG_1,
+                Some("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+                "Subagent task",
+            ),
+            json!({
+                "type": "progress",
+                "uuid": MSG_2,
+                "parentUuid": MSG_1,
+                "sessionId": SID_A,
+                "isSidechain": true,
+            }),
+            sub_assistant(MSG_3, Some(MSG_2), "Abandoned branch"),
+            json!({
+                "type": "user",
+                "uuid": MSG_4,
+                "parentUuid": MSG_2,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "isMeta": true,
+                "message": { "role": "user", "content": "hidden meta" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": tool_1,
+                "parentUuid": MSG_4,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": {
+                    "role": "assistant",
+                    "id": "sub-shared",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": tool_2,
+                "parentUuid": MSG_4,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": {
+                    "role": "assistant",
+                    "id": "sub-shared",
+                    "content": [{"type": "tool_use", "id": "t2", "name": "Grep", "input": {}}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": res_1,
+                "parentUuid": tool_1,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "r1"}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": res_2,
+                "parentUuid": tool_2,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "r2"}]
+                }
+            }),
+            sub_assistant(MSG_6, Some(res_2), "Subagent done"),
+        ],
+    );
+    write_jsonl(
+        &subagents,
+        "agent-alpha",
+        &[
+            sub_user(MSG_1, None, "Before compact"),
+            json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "uuid": MSG_2,
+                "parentUuid": null,
+                "logicalParentUuid": MSG_1,
+                "sessionId": SID_A,
+                "isSidechain": true,
+            }),
+            json!({
+                "type": "user",
+                "uuid": MSG_3,
+                "parentUuid": MSG_2,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "isCompactSummary": true,
+                "message": { "role": "user", "content": "Compact summary" }
+            }),
+            sub_assistant(MSG_4, Some(MSG_3), "After compact"),
+        ],
+    );
+
+    assert_eq!(
+        store.list_subagents(SID_A, Some(&workdir)).unwrap(),
+        vec!["alpha", "beta_1"]
+    );
+
+    // Main conversation must still exclude sidechain entries.
+    let main_msgs = store
+        .get_session_messages(SID_A, SessionQuery::default().directory(&workdir))
+        .unwrap();
+    assert_eq!(main_msgs.len(), 1);
+    assert_eq!(main_msgs[0].text(), Some("Main prompt"));
+
+    // Subagent beta recovers full chain including parallel tool calls and results.
+    let beta_msgs = store
+        .get_subagent_messages(SID_A, "beta_1", SessionQuery::default().directory(&workdir))
+        .unwrap();
+    let beta_ids: Vec<&str> = beta_msgs.iter().map(|m| m.uuid.as_str()).collect();
+    assert_eq!(beta_ids, vec![MSG_1, tool_1, tool_2, res_1, res_2, MSG_6]);
+    assert_eq!(beta_msgs[0].session_id, SID_A);
+    assert_eq!(beta_msgs[0].text(), Some("Subagent task"));
+    assert_eq!(beta_msgs.last().unwrap().text(), Some("Subagent done"));
+
+    // Pagination applies to visible subagent messages.
+    let paged = store
+        .get_subagent_messages(
+            SID_A,
+            "beta_1",
+            SessionQuery::default()
+                .directory(&workdir)
+                .offset(1)
+                .limit(2),
+        )
+        .unwrap();
+    assert_eq!(
+        paged.iter().map(|m| m.uuid.as_str()).collect::<Vec<_>>(),
+        vec![tool_1, tool_2]
+    );
+
+    // Subagent alpha respects compact_boundary and hides isCompactSummary.
+    let alpha_msgs = store
+        .get_subagent_messages(SID_A, "alpha", SessionQuery::default().directory(&workdir))
+        .unwrap();
+    assert_eq!(alpha_msgs.len(), 1);
+    assert_eq!(alpha_msgs[0].uuid, MSG_4);
+    assert_eq!(alpha_msgs[0].text(), Some("After compact"));
+}
+
+#[test]
+fn local_subagents_reject_unsafe_ids_corrupt_files_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let proj = store.projects_dir().join("demo");
+    write_jsonl(&proj, SID_A, &[user_entry(MSG_1, None, SID_A, "Main")]);
+
+    let subagents = proj.join(SID_A).join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+
+    for bad_id in [
+        "",
+        "../escape",
+        r"..\escape",
+        "a/b",
+        r"a\b",
+        "demo.jsonl",
+        ".hidden",
+        "with space",
+    ] {
+        assert!(matches!(
+            store.get_subagent_messages(SID_A, bad_id, SessionQuery::default()),
+            Err(Error::InvalidOption(_))
+        ));
+    }
+
+    // Corrupt JSONL and cyclic parentUuid fail visibly.
+    fs::write(subagents.join("agent-corrupt.jsonl"), "{bad json\n").unwrap();
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "corrupt", SessionQuery::default()),
+        Err(Error::Json { line: 1, .. })
+    ));
+    write_jsonl(
+        &subagents,
+        "agent-cycle",
+        &[
+            json!({
+                "type": "user",
+                "uuid": MSG_1,
+                "parentUuid": MSG_2,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "user", "content": "a" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": MSG_2,
+                "parentUuid": MSG_1,
+                "sessionId": SID_A,
+                "isSidechain": true,
+                "message": { "role": "assistant", "content": "b" }
+            }),
+        ],
+    );
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "cycle", SessionQuery::default()),
+        Err(Error::Protocol(_))
+    ));
+
+    // Symlinked subagent transcript is skipped on list and rejected on direct read.
+    let outside_file = tmp.path().join("outside-subagent.jsonl");
+    fs::write(
+        &outside_file,
+        format!("{}\n", user_entry(MSG_1, None, SID_A, "secret")),
+    )
+    .unwrap();
+    let link_file = subagents.join("agent-linked.jsonl");
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&outside_file, &link_file);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_file(&outside_file, &link_file);
+    if let Err(err) = link_res {
+        if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("unexpected symlink error: {err}");
+    }
+    let listed = store.list_subagents(SID_A, None).unwrap();
+    assert!(!listed.iter().any(|id| id == "linked"));
+    assert!(matches!(
+        store.get_subagent_messages(SID_A, "linked", SessionQuery::default()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+
+    // Symlinked subagents directory blocks both listing and reading.
+    write_jsonl(&proj, SID_B, &[user_entry(MSG_1, None, SID_B, "B")]);
+    let outside_dir = tmp.path().join("outside-subagents");
+    write_jsonl(
+        &outside_dir,
+        "agent-secret",
+        &[user_entry(MSG_2, None, SID_B, "secret")],
+    );
+    fs::create_dir_all(proj.join(SID_B)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir, proj.join(SID_B).join("subagents")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&outside_dir, proj.join(SID_B).join("subagents")).unwrap();
+    assert!(matches!(
+        store.list_subagents(SID_B, None),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+    assert!(matches!(
+        store.get_subagent_messages(SID_B, "secret", SessionQuery::default()),
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+    ));
+}
+
+#[tokio::test]
+async fn external_store_batch_keys_and_minimal_adapter_support() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("workspace");
+    fs::create_dir_all(&repo).unwrap();
+
+    // SessionKey subagent helpers validate IDs and subpaths strictly.
+    let main_key = SessionKey::new(&repo, SID_A).unwrap();
+    assert_eq!(main_key.agent_id().unwrap(), None);
+    let sub_key = SessionKey::subagent(&repo, SID_A, "worker-1").unwrap();
+    assert_eq!(sub_key.subpath.as_deref(), Some("subagents/agent-worker-1"));
+    assert_eq!(sub_key.agent_id().unwrap(), Some("worker-1"));
+    assert!(SessionKey::subagent(&repo, SID_A, "../escape").is_err());
+    let tampered = SessionKey {
+        subpath: Some("subagents/agent-../../escape".into()),
+        ..main_key.clone()
+    };
+    assert!(matches!(tampered.agent_id(), Err(Error::Protocol(_))));
+
+    // InMemorySessionStore::append_batch is atomic across batches and deduplicates UUIDs.
+    let store = Arc::new(InMemorySessionStore::new());
+    let bad_batches = vec![
+        SessionAppendBatch::new(main_key.clone(), vec![user_entry(MSG_1, None, SID_A, "ok")]),
+        SessionAppendBatch::new(sub_key.clone(), vec![json!("not-an-object")]),
+    ];
+    assert!(matches!(
+        store.append_batch(&bad_batches).await,
+        Err(Error::Protocol(_))
+    ));
+    assert!(store.load(&main_key).await.unwrap().is_none());
+
+    let manager = ExternalSessionManager::new(store.clone());
+    manager
+        .append_batch(&[
+            SessionAppendBatch::new(
+                main_key.clone(),
+                vec![
+                    user_entry(MSG_1, None, SID_A, "First"),
+                    json!({"type": "tag", "tag": "t1", "sessionId": SID_A}),
+                ],
+            ),
+            SessionAppendBatch::new(
+                main_key.clone(),
+                vec![
+                    user_entry(MSG_1, None, SID_A, "Duplicate ignored"),
+                    json!({"type": "tag", "tag": "t2", "sessionId": SID_A}),
+                ],
+            ),
+            SessionAppendBatch::new(
+                sub_key.clone(),
+                vec![json!({
+                    "type": "user",
+                    "uuid": MSG_2,
+                    "parentUuid": null,
+                    "sessionId": SID_A,
+                    "isSidechain": true,
+                    "message": { "role": "user", "content": "Subagent prompt" }
+                })],
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_projects().await.unwrap(),
+        vec![main_key.project_key.clone()]
+    );
+    assert!(store.stat(&main_key).await.unwrap().is_some());
+    let rows = store.load(&main_key).await.unwrap().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["message"]["content"], "First");
+    assert_eq!(rows[2]["tag"], "t2");
+
+    // Minimal store implementing only append + load still supports scoped management.
+    struct MinimalStore {
+        inner: InMemorySessionStore,
+    }
+    impl ExternalSessionStore for MinimalStore {
+        fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()> {
+            self.inner.append(key, entries)
+        }
+        fn load<'a>(&'a self, key: &'a SessionKey) -> StoreFuture<'a, Option<Vec<Value>>> {
+            self.inner.load(key)
+        }
+    }
+    let minimal = Arc::new(MinimalStore {
+        inner: InMemorySessionStore::new(),
+    });
+    let minimal_mgr = ExternalSessionManager::new(minimal.clone());
+    let mut entry = user_entry(MSG_1, None, SID_A, "Minimal prompt");
+    entry["cwd"] = json!(normalize_directory(&repo).unwrap());
+    minimal_mgr
+        .append_batch(&[SessionAppendBatch::new(main_key.clone(), vec![entry])])
+        .await
+        .unwrap();
+    let info = minimal_mgr
+        .get_session_info(SID_A, Some(&repo))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.first_prompt.as_deref(), Some("Minimal prompt"));
+    assert_eq!(info.last_modified, info.created_at.unwrap());
+    minimal_mgr
+        .rename_session(SID_A, "Minimal Renamed", Some(&repo))
+        .await
+        .unwrap();
+    let renamed = minimal_mgr
+        .get_session_info(SID_A, Some(&repo))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.custom_title.as_deref(), Some("Minimal Renamed"));
+    // Unscoped list requires list_projects and fails with redacted SessionStore error.
+    assert!(matches!(
+        minimal_mgr.list_sessions(SessionQuery::default()).await,
+        Err(Error::SessionStore {
+            operation: "list_projects"
+        })
+    ));
+}

@@ -8,7 +8,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -18,12 +17,23 @@ use crate::{Error, Result};
 pub(super) const METADATA_WINDOW: usize = 64 * 1024;
 const MAX_FIRST_PROMPT_CHARS: usize = 200;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChainMode {
+    Main,
+    Subagent,
+}
+
+pub(super) struct ExtractedMetadata {
+    pub(super) info: Option<SessionInfo>,
+    pub(super) cwd: Option<String>,
+}
+
 // Metadata needs only the beginning and end of large transcripts. Read through
 // the line boundary so UTF-8 text and individual messages are never split.
 fn read_entries(
     path: &Path,
     metadata_size: Option<u64>,
-    mut visit: impl FnMut(Value),
+    mut visit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut line = String::new();
@@ -51,7 +61,7 @@ fn read_entries(
                     }
                 }
             })?;
-            visit(entry);
+            visit(entry)?;
         }
         if let Some(size) = metadata_size
             && !skipped
@@ -66,44 +76,59 @@ fn read_entries(
     Ok(())
 }
 
-pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Option<SessionInfo>> {
-    let mut first = true;
-    let mut sidechain = false;
-    let mut cwd = None;
-    let mut git_branch = None;
-    let mut first_prompt = None;
-    let mut command = None;
-    let mut custom_title = None;
-    let mut auto_title = None;
-    let mut last_prompt = None;
-    let mut tag = None;
-    let mut created_at = None;
-    read_entries(path, Some(meta.len()), |row| {
-        if first {
-            sidechain = row["isSidechain"] == true;
-            first = false;
+#[derive(Default)]
+struct InfoBuilder {
+    seen_any: bool,
+    sidechain: bool,
+    cwd: Option<String>,
+    git_branch: Option<String>,
+    first_prompt: Option<String>,
+    command: Option<String>,
+    custom_title: Option<String>,
+    auto_title: Option<String>,
+    last_prompt: Option<String>,
+    tag: Option<String>,
+    created_at: Option<u64>,
+    latest_timestamp: Option<u64>,
+}
+
+impl InfoBuilder {
+    fn observe(&mut self, row: &Value) -> Result<()> {
+        if !row.is_object() {
+            return Err(Error::Protocol("invalid stored transcript entry"));
         }
-        if cwd.is_none() {
-            cwd = field(&row, "cwd");
+        if !self.seen_any {
+            self.sidechain = row["isSidechain"] == true;
+            self.seen_any = true;
         }
-        if created_at.is_none() {
-            let ts = &row["timestamp"];
-            created_at = ts
-                .as_u64()
-                .or_else(|| ts.as_str().and_then(parse_iso8601_millis));
+        if self.cwd.is_none() {
+            self.cwd = field(row, "cwd");
         }
-        if let Some(branch) = field(&row, "gitBranch") {
-            git_branch = Some(branch);
+        let ts = &row["timestamp"];
+        let parsed_ts = ts
+            .as_u64()
+            .or_else(|| ts.as_str().and_then(parse_iso8601_millis));
+        if self.created_at.is_none() {
+            self.created_at = parsed_ts;
+        }
+        if let Some(millis) = parsed_ts {
+            self.latest_timestamp = Some(
+                self.latest_timestamp
+                    .map_or(millis, |prev| prev.max(millis)),
+            );
+        }
+        if let Some(branch) = field(row, "gitBranch") {
+            self.git_branch = Some(branch);
         }
         match row["type"].as_str() {
-            Some("summary") => auto_title = field(&row, "summary"),
-            Some("ai-title") => auto_title = field(&row, "aiTitle"),
-            Some("custom-title") => custom_title = field(&row, "customTitle"),
-            Some("last-prompt") => last_prompt = field(&row, "lastPrompt"),
-            Some("tag") => tag = field(&row, "tag"),
+            Some("summary") => self.auto_title = field(row, "summary"),
+            Some("ai-title") => self.auto_title = field(row, "aiTitle"),
+            Some("custom-title") => self.custom_title = field(row, "customTitle"),
+            Some("last-prompt") => self.last_prompt = field(row, "lastPrompt"),
+            Some("tag") => self.tag = field(row, "tag"),
             Some("user")
-                if first_prompt.is_none()
-                    && visible(&row)
+                if self.first_prompt.is_none()
+                    && visible(row, ChainMode::Main)
                     && row.get("toolUseResult").is_none() =>
             {
                 if let Some(text) = message_text(&row["message"]).map(str::trim) {
@@ -111,49 +136,103 @@ pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Option<
                         .strip_prefix("<command-name>")
                         .and_then(|s| s.split_once("</command-name>"))
                         .map(|(name, _)| name)
-                        && command.is_none()
+                        && self.command.is_none()
                     {
-                        command = Some(truncate_prompt(command_name));
+                        self.command = Some(truncate_prompt(command_name));
                     }
                     if !text.is_empty() && !is_skipped_first_prompt(text) {
-                        first_prompt = Some(truncate_prompt(text));
+                        self.first_prompt = Some(truncate_prompt(text));
                     }
                 }
             }
             _ => {}
         }
-    })?;
-    let first_prompt = first_prompt.or(command);
-    let Some(summary) = custom_title
-        .clone()
-        .or(auto_title)
-        .or(last_prompt)
-        .or_else(|| first_prompt.clone())
-    else {
-        return Ok(None);
-    };
-    if sidechain {
-        return Ok(None);
+        Ok(())
     }
-    let last_modified = meta
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Protocol("session timestamp predates Unix epoch"))?
-        .as_millis();
-    Ok(Some(SessionInfo {
-        session_id: id.to_owned(),
-        summary,
-        last_modified: last_modified
+
+    fn finish(
+        self,
+        id: &str,
+        file_size: u64,
+        last_modified: impl FnOnce(Option<u64>) -> Result<u64>,
+    ) -> Result<ExtractedMetadata> {
+        let cwd = self.cwd.clone();
+        let first_prompt = self.first_prompt.or(self.command);
+        let Some(summary) = self
+            .custom_title
+            .clone()
+            .or(self.auto_title)
+            .or(self.last_prompt)
+            .or_else(|| first_prompt.clone())
+        else {
+            return Ok(ExtractedMetadata { info: None, cwd });
+        };
+        if self.sidechain {
+            return Ok(ExtractedMetadata { info: None, cwd });
+        }
+        let last_modified = last_modified(self.latest_timestamp)?;
+        Ok(ExtractedMetadata {
+            info: Some(SessionInfo {
+                session_id: id.to_owned(),
+                summary,
+                last_modified,
+                file_size,
+                custom_title: self.custom_title,
+                first_prompt,
+                git_branch: self.git_branch,
+                cwd: self.cwd,
+                tag: self.tag,
+                created_at: self.created_at,
+            }),
+            cwd,
+        })
+    }
+}
+
+struct ByteCounter(u64);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn info(path: &Path, meta: &fs::Metadata, id: &str) -> Result<Option<SessionInfo>> {
+    let mut builder = InfoBuilder::default();
+    read_entries(path, Some(meta.len()), |row| builder.observe(&row))?;
+    let extracted = builder.finish(id, meta.len(), |_| {
+        let last_modified = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Protocol("session timestamp predates Unix epoch"))?
+            .as_millis();
+        last_modified
             .try_into()
-            .map_err(|_| Error::Protocol("session timestamp outside supported range"))?,
-        file_size: meta.len(),
-        custom_title,
-        first_prompt,
-        git_branch,
-        cwd,
-        tag,
-        created_at,
-    }))
+            .map_err(|_| Error::Protocol("session timestamp outside supported range"))
+    })?;
+    Ok(extracted.info)
+}
+
+pub(super) fn metadata_from_entries(
+    entries: &[Value],
+    id: &str,
+    last_modified: Option<u64>,
+) -> Result<ExtractedMetadata> {
+    let mut builder = InfoBuilder::default();
+    let mut counter = ByteCounter(0);
+    for row in entries {
+        builder.observe(row)?;
+        serde_json::to_writer(&mut counter, row)?;
+        counter.0 = counter.0.saturating_add(1);
+    }
+    builder.finish(id, counter.0, |latest| {
+        Ok(last_modified.or(latest).unwrap_or(0))
+    })
 }
 
 pub(super) fn parse_iso8601_millis(text: &str) -> Option<u64> {
@@ -222,19 +301,23 @@ fn in_main_session(entry: &Value) -> bool {
     entry["isSidechain"] != true && entry["teamName"].as_str().is_none_or(str::is_empty)
 }
 
-fn main_conversation(entry: &Value) -> bool {
+fn conversation(entry: &Value, mode: ChainMode) -> bool {
     matches!(entry["type"].as_str(), Some("user" | "assistant"))
-        && in_main_session(entry)
+        && (mode == ChainMode::Subagent || in_main_session(entry))
         && entry["isMeta"] != true
         && entry["isVisibleInTranscriptOnly"] != true
 }
 
-fn visible(entry: &Value) -> bool {
-    main_conversation(entry) && entry["isCompactSummary"] != true
+fn visible(entry: &Value, mode: ChainMode) -> bool {
+    conversation(entry, mode) && entry["isCompactSummary"] != true
 }
 
-pub(super) fn message(mut entry: Value, session_id: &str) -> Option<SessionMessage> {
-    if !visible(&entry) {
+pub(super) fn message(
+    mut entry: Value,
+    session_id: &str,
+    mode: ChainMode,
+) -> Option<SessionMessage> {
+    if !visible(&entry, mode) {
         return None;
     }
     Some(SessionMessage {
@@ -254,20 +337,54 @@ pub(super) fn message(mut entry: Value, session_id: &str) -> Option<SessionMessa
 
 /// Follow parentUuid, never logicalParentUuid. Compact boundaries deliberately
 /// sever the conversation and the summary carries the earlier context.
-pub(super) fn chain(path: &Path, cutoff: Option<Uuid>) -> Result<Vec<Value>> {
+pub(super) fn chain(path: &Path, cutoff: Option<Uuid>, mode: ChainMode) -> Result<Vec<Value>> {
     let mut entries = Vec::new();
     let mut positions = HashMap::new();
     read_entries(path, None, |row| {
-        if let Some(id) = row["uuid"].as_str()
-            && matches!(
-                row["type"].as_str(),
-                Some("user" | "assistant" | "system" | "progress" | "attachment")
-            )
-        {
-            positions.insert(id.to_ascii_lowercase(), entries.len());
-            entries.push(row);
-        }
+        collect_chain_entry(row, &mut entries, &mut positions)
     })?;
+    build_chain(entries, positions, cutoff, mode)
+}
+
+pub(super) fn chain_from_entries(
+    rows: Vec<Value>,
+    cutoff: Option<Uuid>,
+    mode: ChainMode,
+) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    let mut positions = HashMap::new();
+    for row in rows {
+        collect_chain_entry(row, &mut entries, &mut positions)?;
+    }
+    build_chain(entries, positions, cutoff, mode)
+}
+
+fn collect_chain_entry(
+    row: Value,
+    entries: &mut Vec<Value>,
+    positions: &mut HashMap<String, usize>,
+) -> Result<()> {
+    if !row.is_object() {
+        return Err(Error::Protocol("invalid stored transcript entry"));
+    }
+    if let Some(id) = row["uuid"].as_str()
+        && matches!(
+            row["type"].as_str(),
+            Some("user" | "assistant" | "system" | "progress" | "attachment")
+        )
+    {
+        positions.insert(id.to_ascii_lowercase(), entries.len());
+        entries.push(row);
+    }
+    Ok(())
+}
+
+fn build_chain(
+    entries: Vec<Value>,
+    positions: HashMap<String, usize>,
+    cutoff: Option<Uuid>,
+    mode: ChainMode,
+) -> Result<Vec<Value>> {
     let leaf = if let Some(id) = cutoff {
         let &idx = positions.get(&id.to_string()).ok_or_else(|| {
             io::Error::new(
@@ -275,14 +392,14 @@ pub(super) fn chain(path: &Path, cutoff: Option<Uuid>) -> Result<Vec<Value>> {
                 "target message not found in session",
             )
         })?;
-        if !visible(&entries[idx]) {
+        if !visible(&entries[idx], mode) {
             return Err(Error::InvalidOption(
                 "fork cutoff must reference a conversation message",
             ));
         }
         idx
     } else {
-        let Some(idx) = entries.iter().rposition(main_conversation) else {
+        let Some(idx) = entries.iter().rposition(|row| conversation(row, mode)) else {
             return Ok(Vec::new());
         };
         idx
@@ -303,12 +420,15 @@ pub(super) fn chain(path: &Path, cutoff: Option<Uuid>) -> Result<Vec<Value>> {
     } else {
         entries.len()
     };
-    add_parallel_tools(&entries[..length], &mut selected);
+    add_parallel_tools(&entries[..length], &mut selected, mode);
     let mut chain = Vec::new();
     for (index, row) in entries.into_iter().enumerate() {
         // Keep traversing hidden parents for continuity, but never copy team
         // or subagent data into a fork that will resume as a main session.
-        if !selected.contains(&index) || row["type"] == "progress" || !in_main_session(&row) {
+        if !selected.contains(&index)
+            || row["type"] == "progress"
+            || (mode == ChainMode::Main && !in_main_session(&row))
+        {
             continue;
         }
         if matches!(row["type"].as_str(), Some("user" | "assistant")) && !row["message"].is_object()
@@ -322,12 +442,12 @@ pub(super) fn chain(path: &Path, cutoff: Option<Uuid>) -> Result<Vec<Value>> {
 
 // The CLI can store multiple assistant entries with the same API message ID,
 // followed by sibling tool results. Only recover results from the selected calls.
-fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>) {
+fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>, mode: ChainMode) {
     let assistant_ids: HashSet<_> = selected
         .iter()
         .filter_map(|&i| {
             let row = entries.get(i)?;
-            if row["type"] == "assistant" && visible(row) {
+            if row["type"] == "assistant" && visible(row, mode) {
                 row["message"]["id"].as_str()
             } else {
                 None
@@ -336,7 +456,7 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>) {
         .collect();
     let mut tools = HashSet::new();
     for (i, row) in entries.iter().enumerate() {
-        if !visible(row) || row["type"] != "assistant" {
+        if !visible(row, mode) || row["type"] != "assistant" {
             continue;
         }
         let msg = &row["message"];
@@ -360,7 +480,7 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>) {
         return;
     }
     for (i, row) in entries.iter().enumerate() {
-        if visible(row)
+        if visible(row, mode)
             && row["type"] == "user"
             && row["message"]["content"].as_array().is_some_and(|blocks| {
                 blocks.iter().any(|b| {
@@ -376,17 +496,16 @@ fn add_parallel_tools(entries: &[Value], selected: &mut HashSet<usize>) {
     }
 }
 
-pub(super) fn write_fork(
-    file: &mut File,
+pub(super) fn build_fork_entries(
     chain: Vec<Value>,
     source: &str,
     id: &str,
     title: Option<String>,
-) -> Result<()> {
+) -> Result<Vec<Value>> {
     if chain.is_empty() {
         return Err(Error::InvalidOption("no resumable messages to fork"));
     }
-    let mut out = BufWriter::new(file);
+    let mut out = Vec::with_capacity(chain.len() + usize::from(title.is_some()));
     let mut remapped = HashMap::<String, String>::new();
     let mut parent: Option<String> = None;
     for mut entry in chain {
@@ -409,57 +528,55 @@ pub(super) fn write_fork(
         entry["forkedFrom"] = json!({"sessionId":source,"messageUuid":original});
         remapped.insert(original, uuid.clone());
         parent = Some(uuid);
-        writeln!(out, "{entry}")?;
+        out.push(entry);
     }
     if let Some(title) = title {
-        let entry = json!({"type":"custom-title","sessionId":id,"customTitle":title});
+        out.push(custom_title_entry(id, &title));
+    }
+    Ok(out)
+}
+
+pub(super) fn write_fork(
+    file: &mut File,
+    chain: Vec<Value>,
+    source: &str,
+    id: &str,
+    title: Option<String>,
+) -> Result<()> {
+    let entries = build_fork_entries(chain, source, id, title)?;
+    let mut out = BufWriter::new(file);
+    for entry in entries {
         writeln!(out, "{entry}")?;
     }
     out.flush()?;
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CustomTitleEntry<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    custom_title: &'a str,
-    session_id: &'a str,
+pub(super) fn custom_title_entry(session_id: &str, title: &str) -> Value {
+    json!({
+        "type": "custom-title",
+        "customTitle": title,
+        "sessionId": session_id,
+    })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TagEntry<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    tag: &'a str,
-    session_id: &'a str,
+pub(super) fn tag_entry(session_id: &str, tag: &str) -> Value {
+    json!({
+        "type": "tag",
+        "tag": tag,
+        "sessionId": session_id,
+    })
 }
 
 pub(super) fn append_custom_title(path: &Path, session_id: &str, title: &str) -> Result<()> {
-    append_entry(
-        path,
-        &CustomTitleEntry {
-            kind: "custom-title",
-            custom_title: title,
-            session_id,
-        },
-    )
+    append_entry(path, &custom_title_entry(session_id, title))
 }
 
 pub(super) fn append_tag(path: &Path, session_id: &str, tag: &str) -> Result<()> {
-    append_entry(
-        path,
-        &TagEntry {
-            kind: "tag",
-            tag,
-            session_id,
-        },
-    )
+    append_entry(path, &tag_entry(session_id, tag))
 }
 
-fn append_entry(path: &Path, entry: &impl Serialize) -> Result<()> {
+fn append_entry(path: &Path, entry: &Value) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.read(true).append(true);
     #[cfg(windows)]

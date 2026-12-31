@@ -12,6 +12,27 @@ use super::{
 pub fn controls(input: &mut impl BufRead, output: &mut impl Write) {
     let commands = [
         (
+            json!({"subtype":"get_settings"}),
+            json!({"effective":{"effortLevel":"low"},"sources":[]}),
+        ),
+        (
+            json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}),
+            json!({}),
+        ),
+        (
+            json!({"subtype":"set_mcp_permission_mode_override","serverName":"payments","mode":"default"}),
+            json!({"warning":"unknown server"}),
+        ),
+        (
+            json!({"subtype":"set_mcp_permission_mode_override","serverName":"payments","mode":null}),
+            json!({}),
+        ),
+        (
+            json!({"subtype":"background_tasks","tool_use_id":"tool-1"}),
+            json!({"backgrounded":false}),
+        ),
+        (json!({"subtype":"background_tasks"}), json!({})),
+        (
             json!({"subtype":"mcp_status"}),
             json!({"mcpServers":[{
                 "name":"docs","status":"failed","error":"private diagnostic","config":{"url":"private-url"}

@@ -156,6 +156,9 @@ async fn dynamic_servers() -> TestResult {
 #[tokio::test]
 #[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
 async fn local_stream_and_approval() -> TestResult {
+    use claude_agent_sdk::{
+        PermissionBehavior, PermissionRuleValue, PermissionUpdate, PermissionUpdateDestination,
+    };
     use tokio::sync::mpsc;
 
     let dir = tempfile::tempdir()?;
@@ -190,7 +193,14 @@ async fn local_stream_and_approval() -> TestResult {
             async move {
                 if request.tool_name == "Read" {
                     approve.send("approve").unwrap();
-                    PermissionDecision::allow_with_input(serde_json::json!({"file_path": approved}))
+                    PermissionDecision::allow_with_input_and_permissions(
+                        json!({"file_path": approved}),
+                        [PermissionUpdate::add_rules(
+                            [PermissionRuleValue::with_content("Read", "./approved.txt")],
+                            PermissionBehavior::Allow,
+                            PermissionUpdateDestination::LocalSettings,
+                        )],
+                    )
                 } else {
                     PermissionDecision::deny("Unexpected tool")
                 }
@@ -238,6 +248,14 @@ async fn local_stream_and_approval() -> TestResult {
             events.push(event);
         }
         assert_eq!(events, ["pre", "approve", "post"]);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            dir.path().join(".claude/settings.local.json"),
+        )?)?;
+        assert!(
+            saved["permissions"]["allow"]
+                .as_array()
+                .is_some_and(|rules| rules.iter().any(|rule| rule == "Read(./approved.txt)"))
+        );
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     let model = support::serve(listener, 2, |step, body| {
@@ -440,7 +458,7 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
         .max_turns(1)
         .tools(Vec::<String>::new());
     let store = SessionStore::new(dir.path().join("config"));
-    let model = support::serve(listener, 3, |step, body| {
+    let model = support::serve(listener, 4, |step, body| {
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["thinking"]["display"], "summarized");
         let history = body["messages"].to_string();
@@ -456,6 +474,11 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
             1 => {
                 assert!(history.contains("offline-branch"));
                 Reply::Text("offline-answer")
+            }
+            3 => {
+                assert!(history.contains("guarded-branch"));
+                assert!(!history.contains("offline-branch") && !history.contains("offline-answer"));
+                Reply::Text("guarded-answer")
             }
             _ => {
                 assert!(history.contains("native-branch"));
@@ -508,6 +531,7 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
         let branch_id = uuid::Uuid::new_v4().to_string();
         let native = turn(
             options
+                .clone()
                 .resume(&source)
                 .fork_session(true)
                 .session_id(&branch_id),
@@ -536,6 +560,29 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
             Some("native-answer")
         );
         assert_eq!(store.list_sessions(list.clone())?.len(), 3);
+        let branch = store.get_session_messages(&fork, list.clone())?;
+        let dropped = branch
+            .iter()
+            .position(|m| m.text() == Some("offline-branch"))
+            .unwrap();
+        let guarded = turn(
+            options
+                .resume(&fork)
+                .resume_session_at(&branch[dropped - 1].uuid)
+                .resume_drops_turn(&branch[dropped].uuid)
+                .fork_session(true),
+            "guarded-branch",
+        )
+        .await?;
+        assert_eq!(store.get_session_messages(&fork, list.clone())?, branch);
+        assert_eq!(
+            store
+                .get_session_messages(&guarded, list.clone())?
+                .last()
+                .and_then(|m| m.text()),
+            Some("guarded-answer")
+        );
+        store.delete_session(&guarded, Some(dir.path()))?;
         store.delete_session(&fork, Some(dir.path()))?;
         assert!(store.get_session_info(&fork, None)?.is_none());
         assert_eq!(store.list_sessions(list)?.len(), 2);
@@ -711,4 +758,33 @@ async fn live_query() -> TestResult {
         "missing streamed answer"
     );
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the native Claude CLI, uses only a loopback model fixture"]
+async fn local_verbatim_prompt_and_session_idle() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let options = loopback_cli(dir.path(), &listener)?
+        .tools(Vec::<String>::new())
+        .verbatim_prompts(true)
+        .wait_for_background_agents(true)
+        .build();
+    let model = support::serve(listener, 1, |_, request| {
+        assert!(request["messages"].to_string().contains("/clear"));
+        Reply::Text("kept")
+    });
+    let verify = async {
+        let mut messages = query("/clear", options).await?;
+        let mut results = Vec::new();
+        while let Some(item) = messages.next().await {
+            if let Message::Result(result) = item? {
+                assert!(!result.is_error);
+                results.push(result.result);
+            }
+        }
+        assert_eq!(results, [Some("kept".to_owned())]);
+        Ok(())
+    };
+    run_fixture(model, verify).await
 }

@@ -1,6 +1,7 @@
 //! Strongly typed callback request and response types for tool permissions and hooks.
 
 mod input;
+mod permissions;
 #[cfg(test)]
 mod tests;
 
@@ -9,9 +10,10 @@ use std::fmt;
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 pub use input::*;
+pub use permissions::*;
 
 /// Incoming control request for tool permission checks (`subtype = "can_use_tool"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +43,28 @@ pub struct ToolPermissionRequest {
     pub extra: Map<String, Value>,
 }
 
+impl ToolPermissionRequest {
+    /// Parses `permission_suggestions` into typed [`PermissionSuggestion`] items.
+    ///
+    /// Returns an empty `Vec` when `permission_suggestions` is absent.
+    /// Known official update types validate strictly and fail with
+    /// [`crate::Error::Protocol`] without leaking untrusted input.
+    /// Unrecognized suggestion types decode losslessly into
+    /// [`PermissionSuggestion::Unknown`].
+    pub fn typed_permission_suggestions(&self) -> crate::Result<Vec<PermissionSuggestion>> {
+        parse_permission_suggestions(self.permission_suggestions.as_deref())
+    }
+
+    /// Parses every entry in `permission_suggestions` as a known [`PermissionUpdate`].
+    ///
+    /// Returns an empty `Vec` when `permission_suggestions` is absent.
+    /// Fails with [`crate::Error::Protocol`] if any entry is malformed or has an
+    /// unrecognized `type`.
+    pub fn permission_updates(&self) -> crate::Result<Vec<PermissionUpdate>> {
+        parse_permission_updates(self.permission_suggestions.as_deref())
+    }
+}
+
 fn deserialize_json_object<'de, D>(deserializer: D) -> Result<Value, D::Error>
 where
     D: Deserializer<'de>,
@@ -60,6 +84,11 @@ pub enum PermissionDecision {
     Allow {
         /// Replacement tool input object. `None` keeps the original input.
         updated_input: Option<Value>,
+    },
+    /// Allow and ask the CLI to apply updates to the specified scopes.
+    AllowWithPermissions {
+        updated_input: Option<Value>,
+        updated_permissions: Vec<PermissionUpdate>,
     },
     /// Deny tool execution with a non-empty message and optional interrupt flag.
     Deny {
@@ -85,6 +114,39 @@ impl PermissionDecision {
         }
     }
 
+    /// Allows the tool call using its original input and returns CLI permission updates.
+    ///
+    /// An empty iterator omits `updatedPermissions` on the wire.
+    pub fn allow_with_permissions(updates: impl IntoIterator<Item = PermissionUpdate>) -> Self {
+        let updates: Vec<_> = updates.into_iter().collect();
+        if updates.is_empty() {
+            Self::allow()
+        } else {
+            Self::AllowWithPermissions {
+                updated_input: None,
+                updated_permissions: updates,
+            }
+        }
+    }
+
+    /// Allows the tool call with a modified JSON object input and CLI permission updates.
+    ///
+    /// An empty iterator omits `updatedPermissions` on the wire.
+    pub fn allow_with_input_and_permissions(
+        input: Value,
+        updates: impl IntoIterator<Item = PermissionUpdate>,
+    ) -> Self {
+        let updates: Vec<_> = updates.into_iter().collect();
+        if updates.is_empty() {
+            Self::allow_with_input(input)
+        } else {
+            Self::AllowWithPermissions {
+                updated_input: Some(input),
+                updated_permissions: updates,
+            }
+        }
+    }
+
     /// Denies the tool call with a non-empty message without interrupting the turn.
     pub fn deny(message: impl Into<String>) -> Self {
         Self::Deny {
@@ -103,10 +165,24 @@ impl PermissionDecision {
 
     /// Converts this decision into the control protocol wire payload.
     ///
-    /// Returns a static error without leaking argument contents if the input is not a JSON object
-    /// or if a deny message is empty/whitespace.
+    /// Returns a static error without leaking argument contents if the input is not a JSON object,
+    /// if any permission update is invalid, or if a deny message is empty/whitespace.
     pub(crate) fn into_wire(self, original_input: Value) -> Result<Value, &'static str> {
         match self {
+            Self::AllowWithPermissions {
+                updated_input,
+                updated_permissions,
+            } => {
+                let mut reply = Self::Allow { updated_input }.into_wire(original_input)?;
+                if !updated_permissions.is_empty() {
+                    for update in &updated_permissions {
+                        update.validate()?;
+                    }
+                    reply["updatedPermissions"] = serde_json::to_value(updated_permissions)
+                        .map_err(|_| "failed to serialize updatedPermissions")?;
+                }
+                Ok(reply)
+            }
             Self::Allow { updated_input } => {
                 let effective_input = match updated_input {
                     Some(input) => {
@@ -122,10 +198,10 @@ impl PermissionDecision {
                         original_input
                     }
                 };
-                Ok(json!({
-                    "behavior": "allow",
-                    "updatedInput": effective_input,
-                }))
+                let mut obj = Map::new();
+                obj.insert("behavior".to_owned(), Value::String("allow".to_owned()));
+                obj.insert("updatedInput".to_owned(), effective_input);
+                Ok(Value::Object(obj))
             }
             Self::Deny { message, interrupt } => {
                 if message.trim().is_empty() {

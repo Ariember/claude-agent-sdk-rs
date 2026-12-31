@@ -470,3 +470,91 @@ async fn multi_turn_conversation_controls_and_block_input() -> TestResult {
     timeout(TEST_TIMEOUT, client.close()).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn query_keeps_control_open_for_follow_up_and_hides_internal_state() -> TestResult {
+    let options = mock_options()
+        .env("MOCK_EDGE", "background")
+        .wait_for_background_agents(true)
+        .can_use_tool(|_| async { PermissionDecision::allow() })
+        .build();
+    let messages = collect_stream(query("delegate", options).await?).await?;
+    assert_eq!(
+        messages
+            .iter()
+            .filter_map(Message::text)
+            .collect::<Vec<_>>(),
+        ["first", "follow-up"]
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| matches!(m, Message::System(e) if e.subtype == "session_state_changed"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_applies_backpressure_at_the_cli_acknowledgment_limit() -> TestResult {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let input = futures_util::stream::iter(0..65).map(move |n| {
+        count.fetch_add(1, Ordering::SeqCst);
+        n.to_string()
+    });
+    let mut out =
+        claude_agent_sdk::query_stream(input, mock_options().env("MOCK_EDGE", "burst").build())
+            .await?;
+    assert_eq!(
+        timeout(TEST_TIMEOUT, out.next()).await?.unwrap()?.text(),
+        Some("64")
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 64);
+    let rest = collect_stream(out).await?;
+    assert_eq!(rest[0].text(), Some("1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn streamed_input_handles_merged_results_and_preserves_ids() -> TestResult {
+    use claude_agent_sdk::{QueryInput, UserMessage};
+    let mut a = UserMessage::from("/literal");
+    a.uuid = Some("known".into());
+    a.extra.insert("client_composed".into(), json!(false));
+    let input = QueryInput::stream(futures_util::stream::iter([a, UserMessage::from("@file")]));
+    let warm = claude_agent_sdk::prewarm(
+        mock_options()
+            .env("MOCK_EDGE", "batch")
+            .verbatim_prompts(true)
+            .build(),
+    )
+    .await?;
+    let messages = collect_stream(warm.query(input).await?).await?;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text(), Some("combined"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_waits_for_late_input_and_propagates_input_errors() -> TestResult {
+    use claude_agent_sdk::{Error, QueryInput, query_stream};
+    use futures_util::stream;
+    let (send, recv) = oneshot::channel();
+    let input = stream::iter(["first"]).chain(stream::once(async move { recv.await.unwrap() }));
+    let mut out = query_stream(input, mock_options().build()).await?;
+    assert_eq!(
+        timeout(TEST_TIMEOUT, out.next()).await?.unwrap()?.text(),
+        Some("echo:first")
+    );
+    send.send("second").unwrap();
+    let rest = collect_stream(out).await?;
+    assert_eq!(rest[0].text(), Some("echo:second"));
+    let fail = QueryInput::try_stream(stream::iter([Err::<String, _>(Error::Protocol("input"))]));
+    let mut out = query(fail, mock_options().build()).await?;
+    assert!(matches!(
+        out.next().await,
+        Some(Err(Error::Protocol("input")))
+    ));
+    assert!(out.next().await.is_none());
+    Ok(())
+}

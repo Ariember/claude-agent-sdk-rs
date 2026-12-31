@@ -249,12 +249,94 @@ impl SessionStore {
         let file = self
             .find(session_id, options.directory.as_deref())?
             .ok_or_else(session_not_found)?;
-        let chain = transcript::chain(&file.path, None)?;
+        let chain = transcript::chain(&file.path, None, transcript::ChainMode::Main)?;
         Ok(options.page(
-            chain
-                .into_iter()
-                .filter_map(|entry| transcript::message(entry, &file.id)),
+            chain.into_iter().filter_map(|entry| {
+                transcript::message(entry, &file.id, transcript::ChainMode::Main)
+            }),
         ))
+    }
+
+    /// List subagent IDs persisted under `<session_id>/subagents/agent-<id>.jsonl`,
+    /// sorted alphabetically. Returns an empty list when no subagent transcripts exist.
+    pub fn list_subagents(
+        &self,
+        session_id: &str,
+        directory: Option<&Path>,
+    ) -> Result<Vec<String>> {
+        let file = self
+            .find(session_id, directory)?
+            .ok_or_else(session_not_found)?;
+        let Some(subagents_dir) = self.subagents_dir(&file)? else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&subagents_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(agent_id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("agent-"))
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                .filter(|id| validate_agent_id(id).is_ok())
+            else {
+                continue;
+            };
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if is_link(&meta) || !meta.is_file() {
+                continue;
+            }
+            ids.push(agent_id.to_owned());
+        }
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Reconstruct a subagent's independent conversation history in chronological
+    /// order, including sidechain entries and parallel tool calls/results.
+    /// Applies pagination to visible messages.
+    pub fn get_subagent_messages(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        options: SessionQuery,
+    ) -> Result<Vec<SessionMessage>> {
+        let agent_id = validate_agent_id(agent_id)?;
+        let file = self
+            .find(session_id, options.directory.as_deref())?
+            .ok_or_else(session_not_found)?;
+        let subagents_dir = self.subagents_dir(&file)?.ok_or_else(subagent_not_found)?;
+        let expected_name = format!("agent-{agent_id}.jsonl");
+        let target = subagents_dir.join(&expected_name);
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(subagent_not_found());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if is_link(&meta) || !meta.is_file() {
+            return Err(symlink_or_invalid_error());
+        }
+        let canonical_dir = fs::canonicalize(&subagents_dir)?;
+        let canonical_target = fs::canonicalize(&target)?;
+        let actual_name = canonical_target.file_name().and_then(|s| s.to_str());
+        let name_matches = actual_name.is_some_and(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(&expected_name)
+            } else {
+                name == expected_name
+            }
+        });
+        if canonical_target.parent() != Some(canonical_dir.as_path()) || !name_matches {
+            return Err(symlink_or_invalid_error());
+        }
+        let chain = transcript::chain(&target, None, transcript::ChainMode::Subagent)?;
+        Ok(options.page(chain.into_iter().filter_map(|entry| {
+            transcript::message(entry, &file.id, transcript::ChainMode::Subagent)
+        })))
     }
 
     /// Permanently delete only the exact UUID transcript. Subagent directories,
@@ -271,10 +353,7 @@ impl SessionStore {
         title: &str,
         directory: Option<&Path>,
     ) -> Result<()> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(Error::InvalidOption("session title cannot be empty"));
-        }
+        let title = validate_session_title(title)?;
         let file = self
             .find(session_id, directory)?
             .ok_or_else(session_not_found)?;
@@ -291,18 +370,7 @@ impl SessionStore {
         tag: Option<&str>,
         directory: Option<&Path>,
     ) -> Result<()> {
-        let sanitized = match tag {
-            Some(raw) => {
-                let cleaned = sanitize_tag(raw);
-                if cleaned.is_empty() {
-                    return Err(Error::InvalidOption(
-                        "session tag cannot be empty; pass None to clear",
-                    ));
-                }
-                cleaned
-            }
-            None => String::new(),
-        };
+        let sanitized = validate_session_tag(tag)?;
         let file = self
             .find(session_id, directory)?
             .ok_or_else(session_not_found)?;
@@ -373,7 +441,7 @@ impl SessionStore {
         let file = self
             .find(session_id, options.directory.as_deref())?
             .ok_or_else(session_not_found)?;
-        let chain = transcript::chain(&file.path, cutoff)?;
+        let chain = transcript::chain(&file.path, cutoff, transcript::ChainMode::Main)?;
         let title = options
             .title
             .map(|title| title.trim().to_owned())
@@ -400,6 +468,40 @@ impl SessionStore {
             ));
         }
         Ok(files.pop())
+    }
+
+    fn subagents_dir(&self, file: &TranscriptFile) -> Result<Option<PathBuf>> {
+        let project = file.verify(self)?;
+        let sibling = file.path.with_extension("");
+        if !ensure_real_dir(&sibling)? {
+            return Ok(None);
+        }
+        let canonical_project = fs::canonicalize(project)?;
+        let canonical_sibling = fs::canonicalize(&sibling)?;
+        if canonical_sibling.parent() != Some(canonical_project.as_path())
+            || canonical_sibling.file_name() != file.path.file_stem()
+        {
+            return Err(symlink_or_invalid_error());
+        }
+        let subagents = sibling.join("subagents");
+        if !ensure_real_dir(&subagents)? {
+            return Ok(None);
+        }
+        let canonical_subagents = fs::canonicalize(&subagents)?;
+        let name_matches = canonical_subagents
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case("subagents")
+                } else {
+                    name == "subagents"
+                }
+            });
+        if canonical_subagents.parent() != Some(canonical_sibling.as_path()) || !name_matches {
+            return Err(symlink_or_invalid_error());
+        }
+        Ok(Some(subagents))
     }
 
     // A single path resolver for listing, reads and mutations. Never join
@@ -537,6 +639,56 @@ pub(crate) fn parse_strict_uuid(input: &str) -> Result<Uuid> {
     ))
 }
 
+pub(super) fn validate_agent_id(agent_id: &str) -> Result<&str> {
+    if !agent_id.is_empty()
+        && agent_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Ok(agent_id)
+    } else {
+        Err(Error::InvalidOption("invalid subagent ID"))
+    }
+}
+
+// Never use subpaths supplied by storage as arbitrary local file paths.
+pub(super) fn agent_filename(subpath: &str) -> Result<&str> {
+    let name = subpath.strip_prefix("subagents/").filter(|s| {
+        s.strip_prefix("agent-")
+            .is_some_and(|id| validate_agent_id(id).is_ok())
+    });
+    name.ok_or(Error::Protocol("invalid stored subagent path"))
+}
+
+pub(super) fn subpath_to_agent_id(subpath: &str) -> Result<&str> {
+    agent_filename(subpath)?
+        .strip_prefix("agent-")
+        .ok_or(Error::Protocol("invalid stored subagent path"))
+}
+
+pub(super) fn validate_session_title(title: &str) -> Result<&str> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(Error::InvalidOption("session title cannot be empty"));
+    }
+    Ok(title)
+}
+
+pub(super) fn validate_session_tag(tag: Option<&str>) -> Result<String> {
+    match tag {
+        Some(raw) => {
+            let cleaned = sanitize_tag(raw);
+            if cleaned.is_empty() {
+                return Err(Error::InvalidOption(
+                    "session tag cannot be empty; pass None to clear",
+                ));
+            }
+            Ok(cleaned)
+        }
+        None => Ok(String::new()),
+    }
+}
+
 fn sanitize_tag(input: &str) -> String {
     input
         .chars()
@@ -580,6 +732,10 @@ fn is_link(meta: &fs::Metadata) -> bool {
 
 fn session_not_found() -> Error {
     io::Error::new(io::ErrorKind::NotFound, "session not found").into()
+}
+
+pub(super) fn subagent_not_found() -> Error {
+    io::Error::new(io::ErrorKind::NotFound, "subagent not found").into()
 }
 
 fn symlink_or_invalid_error() -> Error {
