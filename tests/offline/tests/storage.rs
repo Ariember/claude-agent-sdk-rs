@@ -1169,7 +1169,7 @@ async fn default_mirror_retries_per_key_except_on_timeout_and_delivers_result_af
     while let Some(item) = stream.next().await {
         match item.unwrap() {
             Message::System(sys) if sys.subtype == "mirror_error" => {
-                assert!(!format!("{sys:?}").contains("private"));
+                assert!(!format!("{sys:?}").contains("mirror secret"));
                 assert_eq!(sys.session_id.as_deref(), Some(ID));
                 assert!(sys.uuid().is_some());
                 assert!(sys.typed().is_ok());
@@ -1196,7 +1196,7 @@ async fn default_mirror_retries_per_key_except_on_timeout_and_delivers_result_af
         assert_eq!(recorded[0].dropped_entries, 4);
         assert!(!recorded[0].idempotent);
         assert!(!recorded[0].timed_out);
-        assert!(!format!("{:?}", recorded[0]).contains("private"));
+        assert!(!format!("{:?}", recorded[0]).contains("mirror secret"));
         assert_eq!(recorded[1].attempts, 3);
         assert_eq!(
             recorded[1].keys,

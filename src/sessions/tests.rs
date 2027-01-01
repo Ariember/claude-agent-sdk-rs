@@ -536,17 +536,15 @@ fn delete_session_removes_only_target_transcript_and_rejects_invalid_or_ambiguou
     fs::create_dir_all(&workdir_a).unwrap();
     fs::create_dir_all(&workdir_b).unwrap();
 
-    let proj_a = store
-        .projects_dir()
-        .join(sanitize_path_str(&normalize_directory(&workdir_a).unwrap()));
-    let proj_b = store
-        .projects_dir()
-        .join(sanitize_path_str(&normalize_directory(&workdir_b).unwrap()));
+    let norm_a = normalize_directory(&workdir_a).unwrap();
+    let norm_b = normalize_directory(&workdir_b).unwrap();
+    let proj_a = store.projects_dir().join(sanitize_path_str(&norm_a));
+    let proj_b = store.projects_dir().join(sanitize_path_str(&norm_b));
 
     let mut a = user_entry(MSG_1, None, SID_A, "Hi A");
     let mut b = user_entry(MSG_2, None, SID_A, "Hi B");
-    a["cwd"] = json!(workdir_a);
-    b["cwd"] = json!(workdir_b);
+    a["cwd"] = json!(norm_a);
+    b["cwd"] = json!(norm_b);
     let transcript_a = write_jsonl(&proj_a, SID_A, &[a]);
     let transcript_b = write_jsonl(&proj_b, SID_A, &[b]);
     let sibling_dir = proj_a.join(SID_A);
@@ -1243,13 +1241,14 @@ fn directory_filter_checks_transcript_cwd_even_on_exact_name_collisions() {
     let store = SessionStore::new(tmp.path());
     let repo = tmp.path().join("a-b");
     let other = tmp.path().join("a_b");
-    let name = sanitize_path_str(&normalize_directory(&repo).unwrap());
+    let norm_repo = normalize_directory(&repo).unwrap();
+    let name = sanitize_path_str(&norm_repo);
     assert_eq!(
         name,
         sanitize_path_str(&normalize_directory(&other).unwrap())
     );
     let mut user = user_entry(MSG_1, None, SID_A, "private");
-    user["cwd"] = json!(repo);
+    user["cwd"] = json!(norm_repo);
     let original = write_jsonl(&store.projects_dir().join(name), SID_A, &[user]);
     assert!(
         store
@@ -1669,17 +1668,15 @@ fn rename_and_tag_validate_inputs_missing_ambiguous_empty_corrupt_and_directory_
     fs::create_dir_all(&workdir_a).unwrap();
     fs::create_dir_all(&workdir_b).unwrap();
 
-    let proj_a = store
-        .projects_dir()
-        .join(sanitize_path_str(&normalize_directory(&workdir_a).unwrap()));
-    let proj_b = store
-        .projects_dir()
-        .join(sanitize_path_str(&normalize_directory(&workdir_b).unwrap()));
+    let norm_a = normalize_directory(&workdir_a).unwrap();
+    let norm_b = normalize_directory(&workdir_b).unwrap();
+    let proj_a = store.projects_dir().join(sanitize_path_str(&norm_a));
+    let proj_b = store.projects_dir().join(sanitize_path_str(&norm_b));
 
     let mut a = user_entry(MSG_1, None, SID_A, "Hi A");
     let mut b = user_entry(MSG_2, None, SID_A, "Hi B");
-    a["cwd"] = json!(workdir_a);
-    b["cwd"] = json!(workdir_b);
+    a["cwd"] = json!(norm_a);
+    b["cwd"] = json!(norm_b);
     let transcript_a = write_jsonl(&proj_a, SID_A, &[a]);
     let transcript_b = write_jsonl(&proj_b, SID_A, &[b]);
     let orig_a = fs::read(&transcript_a).unwrap();
@@ -1796,13 +1793,14 @@ fn rename_and_tag_validate_inputs_missing_ambiguous_empty_corrupt_and_directory_
     // Exact sanitized-name collision (a-b vs a_b) refuses mutation for the wrong directory.
     let repo = tmp.path().join("a-b");
     let other = tmp.path().join("a_b");
-    let shared_name = sanitize_path_str(&normalize_directory(&repo).unwrap());
+    let norm_repo = normalize_directory(&repo).unwrap();
+    let shared_name = sanitize_path_str(&norm_repo);
     assert_eq!(
         shared_name,
         sanitize_path_str(&normalize_directory(&other).unwrap())
     );
     let mut entry = user_entry(MSG_3, None, SID_B, "private");
-    entry["cwd"] = json!(repo);
+    entry["cwd"] = json!(norm_repo);
     let collision_path = write_jsonl(&store.projects_dir().join(shared_name), SID_B, &[entry]);
     let collision_orig = fs::read(&collision_path).unwrap();
     assert!(matches!(

@@ -1271,7 +1271,8 @@ fn normalize_directory(dir: &Path) -> Result<String> {
     let resolved = match fs::canonicalize(dir) {
         Ok(path) => path,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            normalize_lexical(&std::path::absolute(dir)?)
+            let abs = normalize_lexical(&std::path::absolute(dir)?);
+            canonicalize_existing_ancestor(&abs)?
         }
         Err(err) => return Err(err.into()),
     };
@@ -1280,6 +1281,29 @@ fn normalize_directory(dir: &Path) -> Result<String> {
         .ok_or(Error::InvalidOption("directory path must be valid UTF-8"))?;
     let stripped = strip_windows_verbatim_prefix(text);
     Ok(trim_trailing_separators(&stripped).to_owned())
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path;
+    let mut tail = Vec::new();
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut base) => {
+                for component in tail.into_iter().rev() {
+                    base.push(component);
+                }
+                return Ok(base);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                    return Ok(path.to_path_buf());
+                };
+                tail.push(name);
+                current = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

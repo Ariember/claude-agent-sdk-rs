@@ -8,7 +8,8 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    ClaudeOptions, InMemorySessionStore, SessionQuery, StoreFuture, sessions::SessionMirror,
+    ClaudeOptions, InMemorySessionStore, SessionQuery, StoreFuture,
+    sessions::{SessionMirror, normalize_directory},
 };
 
 const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -75,7 +76,7 @@ impl ExternalSessionStore for RecordingStore {
 async fn imports_raw_entries_and_restores_nested_sidecar_with_actual_project_key() {
     let local = Local::new();
     let main = [
-        json!({"type":"user","uuid":"u","cwd":local.cwd,"message":{"role":"user","content":"main"}}),
+        json!({"type":"user","uuid":"u","cwd":normalize_directory(&local.cwd).unwrap(),"message":{"role":"user","content":"main"}}),
         json!({"type":"custom-title","customTitle":"Pinned"}),
         json!({"type":"unknown","uuid":"hidden","isMeta":true}),
         json!({"type":"tag","tag":"release"}),
@@ -256,7 +257,11 @@ async fn rejects_invalid_ids_missing_transcripts_scope_collisions_and_bad_rows()
         SessionKey::project_key(&collision).unwrap(),
         local.key.project_key
     );
-    fs::write(&local.file, json!({"cwd":collision}).to_string()).unwrap();
+    fs::write(
+        &local.file,
+        json!({"cwd": normalize_directory(&collision).unwrap()}).to_string(),
+    )
+    .unwrap();
     assert!(
         matches!(local.source.import_session_to_store(ID, &store, options.clone()).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound)
     );

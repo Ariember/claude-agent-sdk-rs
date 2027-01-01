@@ -1086,10 +1086,10 @@ mod tests {
                 Box::pin(async move {
                     match key.agent_id()? {
                         Some("io") => {
-                            Err(io::Error::new(io::ErrorKind::TimedOut, "private").into())
+                            Err(io::Error::new(io::ErrorKind::TimedOut, "secret-detail").into())
                         }
                         Some("sdk") => Err(Error::Timeout {
-                            operation: "private",
+                            operation: "secret-detail",
                             duration: Duration::from_secs(2),
                         }),
                         _ => self.0.append(key, entries).await,
@@ -1126,7 +1126,7 @@ mod tests {
         for event in &errors {
             assert!(event.timed_out);
             assert_eq!(event.attempts, 1);
-            assert!(!format!("{event:?}").contains("private"));
+            assert!(!format!("{event:?}").contains("secret-detail"));
         }
         let main = SessionKey::new(dir.path(), ID_1).unwrap();
         for key in [&main, &main.with_subagent("ok").unwrap()] {
