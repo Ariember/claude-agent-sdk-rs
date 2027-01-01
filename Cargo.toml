@@ -13,6 +13,7 @@ publish = ["crates-io"]
 # Claude Code is installed separately. Keep CLI binaries out of the crate.
 include = ["src/**", "examples/**", "tests/real_cli.rs", "tests/support/**", "README.md", "LICENSE", "CHANGELOG.md", "Cargo.toml", "Cargo.lock"]
 description = "Unofficial async Rust SDK for the local Claude Code CLI"
+repository = "https://github.com/Ariember/claude-agent-sdk-rs"
 documentation = "https://docs.rs/claude-agent-sdk-stdio"
 readme = "README.md"
 keywords = ["claude", "agent", "sdk", "tokio"]
