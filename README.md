@@ -10,13 +10,13 @@
 
 ```toml
 [dependencies]
-claude-agent-sdk = { package = "claude-agent-sdk-stdio", version = "0.1.0" }
+claude-agent-sdk = { package = "claude-agent-sdk-stdio", version = "0.1.1" }
 futures-util = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-本地开发时，可将上面的 `version = "0.1.0"` 换成 `path = "../claude agent sdk rs"`，按实际目录调整路径。
+本地开发时，可将上面的 `version = "0.1.1"` 换成 `path = "../claude agent sdk rs"`，按实际目录调整路径。
 
 真实查询沿用 CLI 的认证和计费配置。先在可信目录确认 `claude --version` 可用。CLI 的非交互模式会跳过工作区信任对话框，请为不可信输入限制工具、工作目录和环境变量。
 

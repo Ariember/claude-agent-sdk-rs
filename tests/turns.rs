@@ -1835,9 +1835,10 @@ async fn concurrent_sends_do_not_extend_idle_timeout() {
         assert_eq!(third["message"]["content"], "p3");
         let _ = peer.read_frame().await;
     });
-    let input = stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|msg| (msg, rx))
-    });
+    let input = stream::unfold(
+        rx,
+        |mut rx| async move { rx.recv().await.map(|msg| (msg, rx)) },
+    );
     let opts = ClaudeOptions::builder()
         .custom_transport(transport)
         .idle_timeout(Duration::from_millis(200))

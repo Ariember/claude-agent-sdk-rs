@@ -3352,8 +3352,14 @@ async fn parallel_tool_intervening_text_survives_history_and_fork() {
         assert_eq!(messages[1].message["content"][0]["id"], "tool1");
         assert_eq!(messages[2].text(), Some("checking second target"));
         assert_eq!(messages[3].message["content"][0]["id"], "tool2");
-        assert_eq!(messages[2].parent_uuid.as_deref(), Some(messages[1].uuid.as_str()));
-        assert_eq!(messages[3].parent_uuid.as_deref(), Some(messages[2].uuid.as_str()));
+        assert_eq!(
+            messages[2].parent_uuid.as_deref(),
+            Some(messages[1].uuid.as_str())
+        );
+        assert_eq!(
+            messages[3].parent_uuid.as_deref(),
+            Some(messages[2].uuid.as_str())
+        );
         assert_eq!(messages[5].message["content"][0]["tool_use_id"], "tool2");
         assert_eq!(messages[5].message["content"][1]["text"], "companion note");
         assert_eq!(messages[6].text(), Some("done"));
@@ -3387,7 +3393,10 @@ async fn parallel_tool_intervening_text_survives_history_and_fork() {
         assert_eq!(messages[1].message["content"][0]["id"], "t1");
         assert_eq!(messages[2].text(), Some("between siblings"));
         assert_eq!(messages[3].message["content"][0]["id"], "t2");
-        assert_eq!(messages[2].parent_uuid.as_deref(), Some(messages[0].uuid.as_str()));
+        assert_eq!(
+            messages[2].parent_uuid.as_deref(),
+            Some(messages[0].uuid.as_str())
+        );
     }
 
     // Case 3: Intervening assistant text entry without message.id on the parentUuid chain.
@@ -3416,7 +3425,10 @@ async fn parallel_tool_intervening_text_survives_history_and_fork() {
             .unwrap();
         assert_eq!(messages.len(), 7);
         assert_eq!(messages[2].text(), Some("unidentified text"));
-        assert_eq!(messages[3].parent_uuid.as_deref(), Some(messages[2].uuid.as_str()));
+        assert_eq!(
+            messages[3].parent_uuid.as_deref(),
+            Some(messages[2].uuid.as_str())
+        );
     }
 }
 
@@ -3624,11 +3636,19 @@ async fn special_first_prompts_are_listed_locally_and_externally() {
             .iter()
             .find(|s| s.session_id == gap_sid)
             .expect("missing gap session");
-        assert_eq!(gap_info.first_prompt.as_deref(), Some("Prompt in middle gap"));
+        assert_eq!(
+            gap_info.first_prompt.as_deref(),
+            Some("Prompt in middle gap")
+        );
         assert_eq!(gap_info.summary, "Prompt in middle gap");
         assert!(listed.iter().all(|s| s.session_id != stub_sid));
     }
-    assert!(local.get_session_info(stub_sid, Some(&repo)).unwrap().is_none());
+    assert!(
+        local
+            .get_session_info(stub_sid, Some(&repo))
+            .unwrap()
+            .is_none()
+    );
     assert!(
         remote
             .get_session_info(stub_sid, Some(&repo))

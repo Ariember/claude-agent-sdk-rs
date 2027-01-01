@@ -267,12 +267,12 @@ impl ClaudeClient {
             }
         };
         match (until, self.0.idle_timeout) {
-            (Some(until), Some(duration)) => timeout_at(until, read)
-                .await
-                .map_err(|_| Error::Timeout {
+            (Some(until), Some(duration)) => {
+                timeout_at(until, read).await.map_err(|_| Error::Timeout {
                     operation: "receive_response",
                     duration,
-                })?,
+                })?
+            }
             _ => read.await,
         }
     }

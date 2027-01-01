@@ -193,9 +193,7 @@ impl InfoBuilder {
         if let Some(v) = self.command {
             map.insert("command_fallback".into(), Value::String(v));
         }
-        if !has_prompt
-            && let Some(v) = self.media_fallback
-        {
+        if !has_prompt && let Some(v) = self.media_fallback {
             map.insert("media_fallback".into(), Value::String(v));
         }
         if let Some(v) = self.custom_title {
@@ -335,10 +333,7 @@ impl InfoBuilder {
             {
                 command_message = Some(message);
             }
-            if human_origin
-                && human_fallback.is_none()
-                && !is_non_prompt_human_wrapper(text)
-            {
+            if human_origin && human_fallback.is_none() && !is_non_prompt_human_wrapper(text) {
                 human_fallback = Some(text);
             }
         }
