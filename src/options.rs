@@ -118,7 +118,87 @@ pub enum ThinkingDisplay {
     Highlights,
 }
 
+/// A named set of built-in tools provided by the CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolsPreset {
+    /// Explicitly request the default Claude Code tools (`--tools=default`).
+    ClaudeCode,
+}
+
+/// A tool list or a preset, as accepted by [`ClaudeOptionsBuilder::tools`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Tools {
+    Preset {
+        preset: ToolsPreset,
+    },
+    #[serde(untagged)]
+    List(Vec<String>),
+}
+
+impl From<ToolsPreset> for Tools {
+    fn from(preset: ToolsPreset) -> Self {
+        Self::Preset { preset }
+    }
+}
+
+impl<I: IntoIterator> From<I> for Tools
+where
+    I::Item: Into<String>,
+{
+    fn from(tools: I) -> Self {
+        Self::List(tools.into_iter().map(Into::into).collect())
+    }
+}
+
 const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
+const CLIENT_APP_ENV: &str = "CLAUDE_AGENT_SDK_CLIENT_APP";
+
+/// Identify the calling Cargo package without including local build metadata.
+/// Use with [`ClaudeOptionsBuilder::client_app`] to opt into sending this label.
+/// The macro expands in the application and reads its package name and version.
+#[macro_export]
+macro_rules! cargo_client_app {
+    () => {{
+        let label = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+        label.split_once('+').map_or(label, |(public, _)| public)
+    }};
+}
+
+// The CLI uses this label in a User-Agent suffix. Accept an optional @scope/
+// and /version, without repairing or truncating a malformed identifier.
+fn valid_client_app(label: &str) -> bool {
+    if label.is_empty() {
+        return true; // Explicit opt-out.
+    }
+    if label.len() > 128 {
+        return false;
+    }
+    let name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    let unscoped = if let Some(scoped) = label.strip_prefix('@') {
+        let Some((scope, rest)) = scoped.split_once('/') else {
+            return false;
+        };
+        if scope.is_empty() || !scope.bytes().all(name_byte) {
+            return false;
+        }
+        rest
+    } else {
+        label
+    };
+    let starts_alnum = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric());
+    let mut parts = unscoped.splitn(2, '/');
+    let name = parts.next().unwrap_or_default();
+    starts_alnum(name)
+        && name.bytes().all(name_byte)
+        && parts.next().is_none_or(|version| {
+            starts_alnum(version)
+                && version
+                    .bytes()
+                    .all(|b| name_byte(b) || matches!(b, b'!' | b'+'))
+        })
+}
 
 /// Put this block between the cacheable prefix and the session-specific suffix
 /// in [`ClaudeOptionsBuilder::system_prompt_blocks`].
@@ -195,6 +275,7 @@ pub struct ClaudeOptions {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) inherit_env: bool,
     pub(crate) env: BTreeMap<OsString, Option<OsString>>,
+    client_app: Option<String>,
     model: Option<String>,
     permission_mode: Option<PermissionMode>,
     permission_prompt_tool_name: Option<String>,
@@ -207,7 +288,7 @@ pub struct ClaudeOptions {
     max_turns: Option<u32>,
     max_budget_usd: Option<f64>,
     json_schema: Option<Value>,
-    tools: Option<Vec<String>>,
+    tools: Option<Tools>,
     allowed_tools: Vec<String>,
     disallowed_tools: Vec<String>,
     pub(crate) resume: Option<String>,
@@ -248,6 +329,7 @@ impl Default for ClaudeOptions {
             cwd: None,
             inherit_env: true,
             env: BTreeMap::new(),
+            client_app: None,
             model: None,
             permission_mode: None,
             permission_prompt_tool_name: None,
@@ -370,6 +452,14 @@ impl ClaudeOptions {
             ));
         }
         self.validate_launch()?;
+        if self.custom_transport.is_none()
+            && let Some(label) = self.child_env(CLIENT_APP_ENV)
+            && !label.to_str().is_some_and(valid_client_app)
+        {
+            return Err(Error::InvalidOption(
+                "client_app must be empty or an ASCII package name with optional scope and version (max 128 characters)",
+            ));
+        }
         self.session_mirror.validate()?;
         if self.session_store.is_some() {
             if self.no_session_persistence
@@ -615,7 +705,12 @@ impl ClaudeOptions {
             args.push(format!("--json-schema={schema}"));
         }
         if let Some(tools) = &self.tools {
-            args.push(format!("--tools={}", tools.join(",")));
+            args.push(match tools {
+                Tools::Preset {
+                    preset: ToolsPreset::ClaudeCode,
+                } => "--tools=default".into(),
+                Tools::List(names) => format!("--tools={}", names.join(",")),
+            });
         }
         self.extensions.args(&mut args, self);
         if !self.disallowed_tools.is_empty() {
@@ -662,6 +757,15 @@ impl ClaudeOptionsBuilder {
 
     pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
         self.0.set_env(key.into(), None);
+        self
+    }
+
+    /// Set the local CLI's `CLAUDE_AGENT_SDK_CLIENT_APP` request label.
+    /// Use a public identifier like `my-app/1.0`, `@org/my-app` or
+    /// [`cargo_client_app!`]. The empty string opts out. This option takes
+    /// precedence over the child environment regardless of builder order.
+    pub fn client_app(mut self, label: impl Into<String>) -> Self {
+        self.0.client_app = Some(label.into());
         self
     }
 
@@ -776,9 +880,11 @@ impl ClaudeOptionsBuilder {
         self
     }
 
-    /// Set the built-in tool set. An explicitly empty list disables all tools.
-    pub fn tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.0.tools = Some(tools.into_iter().map(Into::into).collect());
+    /// Select built-in tools by name or pass [`ToolsPreset::ClaudeCode`].
+    /// An empty list disables all built-ins. Omitting this option leaves
+    /// `--tools` off the command line. The last selection wins.
+    pub fn tools(mut self, tools: impl Into<Tools>) -> Self {
+        self.0.tools = Some(tools.into());
         self
     }
 
@@ -1146,6 +1252,9 @@ impl ClaudeOptionsBuilder {
 
     pub fn build(mut self) -> ClaudeOptions {
         self.configure_wait();
+        if let Some(label) = self.0.client_app.take() {
+            self.0.set_env(CLIENT_APP_ENV.into(), Some(label.into()));
+        }
         if self.0.file_checkpointing && self.0.env_override(FILE_CHECKPOINTING_ENV).is_none() {
             self.0.set_env(
                 OsString::from(FILE_CHECKPOINTING_ENV),

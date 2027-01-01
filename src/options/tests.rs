@@ -128,6 +128,88 @@ fn default_options_use_cli_preset_and_omit_checkpoint_env() {
 }
 
 #[test]
+fn tools_distinguish_omission_preset_and_explicit_lists() {
+    let flags = |builder| {
+        checked(builder)
+            .args()
+            .into_iter()
+            .filter(|arg| arg.starts_with("--tools="))
+            .collect::<Vec<_>>()
+    };
+    let base = ClaudeOptions::builder();
+    assert!(flags(base.clone()).is_empty());
+    let preset = base.clone().tools(ToolsPreset::ClaudeCode);
+    assert_eq!(flags(preset.clone()), ["--tools=default"]);
+    assert_eq!(
+        flags(preset.clone().tools(Vec::<String>::new())),
+        ["--tools="]
+    );
+    assert_eq!(
+        flags(preset.tools(["Read", "Glob"].into_iter().map(String::from))),
+        ["--tools=Read,Glob"]
+    );
+
+    let config = json!({"type":"preset","preset":"claude_code"});
+    let tools: Tools = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&tools).unwrap(), config);
+    assert_eq!(
+        flags(base.tools(["Read"]).tools(tools)),
+        ["--tools=default"]
+    );
+    let list: Tools = serde_json::from_value(json!(["Read", "Glob"])).unwrap();
+    assert_eq!(list, Tools::from(["Read", "Glob"]));
+    assert!(serde_json::from_value::<Tools>(json!({"type":"preset","preset":"other"})).is_err());
+}
+
+#[test]
+fn client_app_validates_the_effective_label_without_echoing_it() {
+    let base = ClaudeOptions::builder().env_clear();
+    for label in [
+        "",
+        "my-app",
+        "@org/my.app_2",
+        "@org/app/1!2.3-rc+4",
+        &"a".repeat(128),
+    ] {
+        let opts = checked(
+            base.clone()
+                .client_app(label)
+                .env(CLIENT_APP_ENV, "ignored"),
+        );
+        assert_eq!(
+            opts.child_env(CLIENT_APP_ENV).as_deref(),
+            Some(OsStr::new(label))
+        );
+        assert_eq!(opts.args(), ClaudeOptions::default().args());
+    }
+    for label in [
+        "secret\r\n",
+        "a\0b",
+        "应用",
+        "a b",
+        "a,b",
+        "a(b)",
+        "./path",
+        "/path",
+        "-app",
+        "a/",
+        "a/.1",
+        "a/b/c",
+        "@org",
+        "@/app",
+        "@org//1",
+        "a+b",
+        &"a".repeat(129),
+    ] {
+        invalid(base.clone().client_app(label));
+    }
+    invalid(base.env(CLIENT_APP_ENV, "secret with spaces"));
+    invalid(ClaudeOptions::builder().client_app("app").custom_transport(
+        crate::CustomTransport::new(|_| Ok((tokio::io::empty(), tokio::io::sink()))),
+    ));
+}
+
+#[test]
 fn prompt_selection_preserves_appended_instructions() {
     let base = ClaudeOptions::builder().append_system_prompt("extra");
     let full = checked(base.clone()).args();

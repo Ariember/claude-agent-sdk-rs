@@ -9,7 +9,8 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use claude_agent_sdk::{
     ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, Effort, Error, ForkSessionOptions,
     HookEvent, HookOutput, McpServer, McpServerConfig, McpToolResult, Message, PermissionDecision,
-    PermissionMode, SessionQuery, SessionStore, ThinkingConfig, ThinkingDisplay, query,
+    PermissionMode, SessionQuery, SessionStore, ThinkingConfig, ThinkingDisplay, ToolsPreset,
+    query,
 };
 use futures_util::StreamExt;
 use serde_json::json;
@@ -67,6 +68,7 @@ fn loopback_cli(root: &Path, listener: &TcpListener) -> std::io::Result<ClaudeOp
 async fn handshake_and_controls() -> TestResult {
     let dir = tempfile::tempdir()?;
     let options = isolated_cli(dir.path())
+        .tools(ToolsPreset::ClaudeCode)
         .can_use_tool(|_| async { PermissionDecision::deny("No tools during handshake") })
         .hook(HookEvent::PreToolUse, Some("Read"), |_| async {
             HookOutput::deny("No tools during handshake")
@@ -521,6 +523,11 @@ async fn local_session_fork_resume_and_delete() -> TestResult {
         let sessions = store.list_sessions(list.clone())?;
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, source);
+        assert!(
+            store
+                .list_sessions(list.clone().include_programmatic(false))?
+                .is_empty()
+        );
         store.rename_session(&source, "Source title", Some(dir.path()))?;
         store.tag_session(&source, Some("example"), Some(dir.path()))?;
         let info = store.get_session_info(&source, Some(dir.path()))?.unwrap();

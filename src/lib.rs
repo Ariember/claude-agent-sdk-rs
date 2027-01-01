@@ -36,6 +36,7 @@ pub use options::{
     SandboxNetworkDeny, SandboxNetworkException, SandboxNetworkPattern, SandboxNetworkYesLasts,
     SandboxRipgrep, SandboxRipgrepConfig, SandboxSettings, SandboxSigv4Config, SandboxSigv4Policy,
     SandboxTlsTerminateConfig, SettingSource, SettingsDelivery, ThinkingConfig, ThinkingDisplay,
+    Tools, ToolsPreset,
 };
 pub use runtime::*;
 pub use sessions::*;

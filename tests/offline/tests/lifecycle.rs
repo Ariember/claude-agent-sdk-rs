@@ -8,7 +8,7 @@ use std::{
 
 use claude_agent_sdk::{
     ClaudeClient, ClaudeOptions, ClaudeOptionsBuilder, Error, HookEvent, HookOutput, Message,
-    PermissionMode, query,
+    PermissionMode, ToolsPreset, cargo_client_app, query,
 };
 use futures_util::StreamExt;
 use tempfile::TempDir;
@@ -307,6 +307,21 @@ async fn eof_malformed_frame_turn_error_and_idle_timeout_are_distinguishable() {
             ..
         }))
     ));
+}
+
+#[tokio::test]
+async fn child_receives_the_callers_cargo_label_and_explicit_tool_preset() {
+    let options = ClaudeOptions::builder()
+        .cli_path(MOCK)
+        .client_app(cargo_client_app!())
+        .env_clear()
+        .env("MOCK_EDGE", "sdk-identity")
+        .env("CLAUDE_AGENT_SDK_CLIENT_APP", "other")
+        .env("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP", "outer")
+        .tools(ToolsPreset::ClaudeCode)
+        .build();
+    let client = ClaudeClient::connect(options).await.unwrap();
+    client.close().await.unwrap();
 }
 
 #[tokio::test]

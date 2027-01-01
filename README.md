@@ -138,6 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 权限、Hook 和 MCP
 
+省略 `tools` 时不传 `--tools`。`.tools(ToolsPreset::ClaudeCode)` 显式传入 `--tools=default`，对应配置 `{"type":"preset","preset":"claude_code"}`。也可用 `.tools(["Read", "Glob"])` 指定列表，或用 `.tools(Vec::<String>::new())` 禁用全部内置工具。多次设置以最后一次为准。工具选择与审批规则分开配置。
+
 `can_use_tool` 接收 CLI 转交的审批请求。已被权限规则或模式自动批准的调用可能不会触发审批。需要在工具运行前检查时，注册 `PreToolUse`，并用 `HookOutput::ask` 显式要求审批，或用 `HookOutput::deny` 拦截。
 
 `hook_with_policy(event, matcher, timeout, HookFailure::Block, callback)` 接受返回 `Result<HookOutput>` 的异步回调。回调失败、超时或 panic 时向 CLI 报错，并要求 CLI 阻断对应操作。CLI 未声明支持或拒绝注册时，连接失败。原有 Hook 接口保留 CLI 的默认失败策略。
@@ -467,6 +469,7 @@ async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
 | `max_message_bytes` | 限制每条输入和输出 NDJSON 的字节数，不含换行符，超过限制返回 `MessageTooLarge`。默认不限。 |
 | `custom_transport` | `CustomTransport::new` 接受非阻塞工厂，每次连接传入启动参数并返回 Tokio 的读写端。参数可能含私有配置。由调用者管理进程、环境和目录，不能同时设置子进程选项或会话镜像。进程 ID 为 0。 |
 | `cwd`、`env`、`env_remove`、`env_clear` | 只改变子进程。默认继承环境，显式 PATH 覆盖搜索路径。清空环境后可按需加入系统变量。 |
+| `client_app` | 设置 CLI 请求中的公开应用标识，优先于环境变量 `CLAUDE_AGENT_SDK_CLIENT_APP`。用 `.client_app("")` 关闭。 |
 | `request_timeout` | 默认 60 秒，覆盖控制请求的写入和应答，以及用户消息写入。超时后移除请求映射，迟到的响应不会串到新请求。SDK 不自动重试。 |
 | `initialize_timeout` | 默认沿用请求超时，可为需要较长启动时间的 MCP 服务单独设置。 |
 | `idle_timeout` | 默认关闭。设置后限制 `query` 或 `receive_response` 等待下一条消息的时间。会话读超时后可以继续接收、请求中断或关闭。 |
@@ -475,6 +478,19 @@ async fn restore(client: &ClaudeClient, checkpoint: &str, confirmed: bool)
 | `message_backpressure` | 可选。队列满后按每条消息的时限等待空位，超时返回 `Timeout`。等待期间可处理紧随其后的控制帧，遇到下一条应用消息时暂停读管道，请保持消费者运行。 |
 | `callback_timeout` | 默认无本地上限。限制审批、Hook 和进程内 MCP 异步回调。逐个 Hook 设置的时限优先。 |
 | `stderr` | 独立任务按行交给同步回调。回调应快速返回。默认持续排空且不打印。 |
+
+本地子进程默认使用 `CLAUDE_CODE_ENTRYPOINT=sdk-cli`，便于 `include_programmatic(false)` 排除 SDK 会话。可用 `env` 覆盖或 `env_remove` 移除。即使调用 `env_clear()`，SDK 仍会设置默认入口，并始终将 `CLAUDE_AGENT_SDK_VERSION` 设为当前 Rust SDK 的版本。
+
+应用标识可用 `my-app/1.0` 或 `@org/my-app` 等格式，最长 128 个 ASCII 字符。包名和可选版本以字母或数字开头，可含 `.`、`_`、`-`，版本还可含 `!` 和 `+`。非法值在启动前返回 `Error::InvalidOption`。本项目使用外部 CLI，默认不推导应用名，也不转发外层会话的 `CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP`。要公开调用方的 Cargo 包名和版本，可使用以下写法，宏会去掉版本中的 `+构建元数据`。
+
+```rust
+use claude_agent_sdk::{ClaudeOptions, ToolsPreset, cargo_client_app};
+
+let options = ClaudeOptions::builder()
+    .client_app(cargo_client_app!())
+    .tools(ToolsPreset::ClaudeCode)
+    .build();
+```
 
 Windows 下优先使用原生 `claude.exe`。识别到标准 npm 或 pnpm 的 Claude 启动器时，直接运行其原生文件或通过 Node 运行对应脚本。普通 `.cmd`、`.bat` 拒绝引号、换行及危险展开字符。命令行过长时系统提示词、追加提示词、MCP 和设置可转存临时文件，进程退出后清理。仍超限会明确报错。用户提示词始终通过 stdin 发送。
 

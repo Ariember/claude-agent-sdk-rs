@@ -59,6 +59,16 @@ pub fn run() -> bool {
     );
 
     match scenario.as_str() {
+        "sdk-identity" => {
+            assert_eq!(env::var("CLAUDE_CODE_ENTRYPOINT").unwrap(), "sdk-cli");
+            assert_eq!(
+                env::var("CLAUDE_AGENT_SDK_CLIENT_APP").unwrap(),
+                concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))
+            );
+            assert!(env::var_os("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP").is_none());
+            assert!(env::args().any(|arg| arg == "--tools=default"));
+            while read_frame(&mut input).is_some() {}
+        }
         "mirror" | "mirror-at-exit" | "restore" | "wrong-project" => {
             let args: Vec<_> = env::args().collect();
             assert!(args.iter().any(|s| s == "--session-mirror"));

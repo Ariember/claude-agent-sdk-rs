@@ -324,15 +324,7 @@ impl Transport {
         if let Some(dir) = &options.cwd {
             command.current_dir(dir);
         }
-        if !options.inherit_env {
-            command.env_clear();
-        }
-        for (key, value) in &options.env {
-            match value {
-                Some(value) => command.env(key, value),
-                None => command.env_remove(key),
-            };
-        }
+        Self::configure_cli_env(&mut command, options);
 
         let child = command.spawn().map_err(|source| Error::Spawn {
             path: program.clone(),
@@ -344,6 +336,26 @@ impl Transport {
             #[cfg(windows)]
             _temp_files: temp_files,
         })
+    }
+
+    fn configure_cli_env(command: &mut Command, options: &ClaudeOptions) {
+        if !options.inherit_env {
+            command.env_clear();
+        }
+        // Use the generic SDK entrypoint recognized by local session readers.
+        // An explicit child override (including removal) wins over this default.
+        command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+        for (key, value) in &options.env {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        // This SDK launches an external CLI. Never forward a derived app label
+        // from an outer session to a CLI whose isolation guarantees are unknown.
+        command
+            .env("CLAUDE_AGENT_SDK_VERSION", env!("CARGO_PKG_VERSION"))
+            .env_remove("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP");
     }
 
     pub fn spawn<F, Fut>(options: &ClaudeOptions, read: F) -> Result<Self>
@@ -559,6 +571,46 @@ async fn supervise(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cli_identity_overrides_ambient_values_and_respects_entrypoint_overrides() {
+        const ENTRY: &str = "CLAUDE_CODE_ENTRYPOINT";
+        const VERSION: &str = "CLAUDE_AGENT_SDK_VERSION";
+        const DERIVED: &str = "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP";
+        let base = ClaudeOptions::builder().env_clear();
+        for (options, entry) in [
+            (ClaudeOptions::default(), Some("sdk-cli")),
+            (
+                base.clone()
+                    .env(VERSION, "other")
+                    .env(DERIVED, "outer")
+                    .build(),
+                Some("sdk-cli"),
+            ),
+            (
+                base.clone()
+                    .env(ENTRY, "custom")
+                    .env_remove(VERSION)
+                    .build(),
+                Some("custom"),
+            ),
+            (base.env_remove(ENTRY).build(), None),
+        ] {
+            let mut command = Command::new("claude");
+            command.env(ENTRY, "outer").env(DERIVED, "outer");
+            Transport::configure_cli_env(&mut command, &options);
+            let value = |key: &str| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find(|(name, _)| *name == key)
+                    .and_then(|(_, value)| value?.to_str())
+            };
+            assert_eq!(value(ENTRY), entry);
+            assert_eq!(value(VERSION), Some(env!("CARGO_PKG_VERSION")));
+            assert_eq!(value(DERIVED), None);
+        }
+    }
 
     #[tokio::test]
     async fn frames_handle_crlf_blank_lines_and_unterminated_tail() {
