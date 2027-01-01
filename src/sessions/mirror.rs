@@ -956,15 +956,11 @@ mod tests {
     impl ExternalSessionStore for FlakyStore {
         fn append<'a>(&'a self, key: &'a SessionKey, entries: &'a [Value]) -> StoreFuture<'a, ()> {
             Box::pin(async move {
-                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
                 if self.stall {
                     std::future::pending::<()>().await;
                 }
-                if self
-                    .fail_first
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-                {
+                if attempt < self.fail_first.load(Ordering::SeqCst) {
                     return Err(Error::InvalidOption("private transient error"));
                 }
                 self.inner.append(key, entries).await
