@@ -1712,3 +1712,157 @@ async fn typed_queries_follow_reinitialization_without_exposing_account_data() {
     client.close().await.unwrap();
     peer_done.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn controlled_query_arms_timeout_and_reports_eof_on_concurrent_send() {
+    // 1. Concurrent send_message while parked idle arms idle_timeout instead of hanging.
+    let (parked_tx, parked_rx) = oneshot::channel::<()>();
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let first = peer.read_frame().await.unwrap();
+        peer.write_frame(&result_frame("first", &[first["uuid"].as_str().unwrap()]))
+            .await;
+        let second = peer.read_frame().await.unwrap();
+        assert_eq!(second["message"]["content"], "two");
+        // Hold stdout open without replying until the client times out and drops.
+        let _ = peer.read_frame().await;
+    });
+    let opts = ClaudeOptions::builder()
+        .custom_transport(transport)
+        .idle_timeout(Duration::from_millis(200))
+        .build();
+    let mut run = claude_agent_sdk::query_controlled("one", opts)
+        .await
+        .unwrap();
+    assert_eq!(run.next().await.unwrap().unwrap().text(), Some("first"));
+    let control = run.client();
+    let sender = tokio::spawn(async move {
+        parked_rx.await.unwrap();
+        // Wait well past idle_timeout while idle to confirm no spurious timeout fires.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        control.send_message("two").await.unwrap();
+    });
+    parked_tx.send(()).unwrap();
+    let start = tokio::time::Instant::now();
+    let err = run.next().await.unwrap().unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Timeout {
+            operation: "receive_response",
+            duration
+        } if duration == Duration::from_millis(200)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_millis(700));
+    sender.await.unwrap();
+    drop(run);
+    peer_done.await.unwrap();
+
+    // 2. Concurrent send_message followed by clean EOF reports MissingResult instead of None.
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let first = peer.read_frame().await.unwrap();
+        peer.write_frame(&result_frame("first", &[first["uuid"].as_str().unwrap()]))
+            .await;
+        let second = peer.read_frame().await.unwrap();
+        assert_eq!(second["message"]["content"], "two");
+        peer.shutdown().await;
+    });
+    let opts = ClaudeOptions::builder()
+        .custom_transport(transport)
+        .idle_timeout(Duration::from_secs(1))
+        .build();
+    let mut run = claude_agent_sdk::query_controlled("one", opts)
+        .await
+        .unwrap();
+    assert_eq!(run.next().await.unwrap().unwrap().text(), Some("first"));
+    let control = run.client();
+    let (item, send_res) = tokio::join!(run.next(), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control.send_message("two").await
+    });
+    send_res.unwrap();
+    assert!(matches!(item, Some(Err(Error::MissingResult))));
+    drop(run);
+    peer_done.await.unwrap();
+
+    // 3. Failed concurrent send_message rolls back pending state and does not trigger spurious timeout.
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let first = peer.read_frame().await.unwrap();
+        peer.write_frame(&result_frame("first", &[first["uuid"].as_str().unwrap()]))
+            .await;
+        let second = peer.read_frame().await.unwrap();
+        assert_eq!(second["message"]["content"], "ok");
+        peer.write_frame(&result_frame("ok", &[second["uuid"].as_str().unwrap()]))
+            .await;
+        assert!(peer.read_frame().await.is_none());
+    });
+    let opts = ClaudeOptions::builder()
+        .custom_transport(transport)
+        .max_message_bytes(256)
+        .idle_timeout(Duration::from_millis(100))
+        .build();
+    let mut run = claude_agent_sdk::query_controlled("one", opts)
+        .await
+        .unwrap();
+    assert_eq!(run.next().await.unwrap().unwrap().text(), Some("first"));
+    let control = run.client();
+    let (item, ()) = tokio::join!(run.next(), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(
+            control.send_message("x".repeat(512)).await,
+            Err(Error::MessageTooLarge { limit: 256 })
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        control.send_message("ok").await.unwrap();
+    });
+    assert_eq!(item.unwrap().unwrap().text(), Some("ok"));
+    run.close().await.unwrap();
+    peer_done.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_sends_do_not_extend_idle_timeout() {
+    // Both QueryInput::stream and concurrent ControlledQuery sends must not reset idle_timeout.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<UserMessage>();
+    let (transport, peer_done) = transport_with(|mut peer| async move {
+        peer.accept_initialize(json!({})).await;
+        let first = peer.read_frame().await.unwrap();
+        assert_eq!(first["message"]["content"], "p1");
+        let second = peer.read_frame().await.unwrap();
+        assert_eq!(second["message"]["content"], "p2");
+        let third = peer.read_frame().await.unwrap();
+        assert_eq!(third["message"]["content"], "p3");
+        let _ = peer.read_frame().await;
+    });
+    let input = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|msg| (msg, rx))
+    });
+    let opts = ClaudeOptions::builder()
+        .custom_transport(transport)
+        .idle_timeout(Duration::from_millis(200))
+        .build();
+    let mut run = claude_agent_sdk::query_controlled(QueryInput::stream(input), opts)
+        .await
+        .unwrap();
+    let control = run.client();
+    tx.send(UserMessage::from("p1")).unwrap();
+    let start = tokio::time::Instant::now();
+    let (item, ()) = tokio::join!(run.next(), async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        tx.send(UserMessage::from("p2")).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        control.send_message("p3").await.unwrap();
+    });
+    assert!(matches!(
+        item,
+        Some(Err(Error::Timeout {
+            operation: "receive_response",
+            duration
+        })) if duration == Duration::from_millis(200)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_millis(200));
+    drop(control);
+    drop(run);
+    peer_done.await.unwrap();
+}

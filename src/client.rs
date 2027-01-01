@@ -177,11 +177,12 @@ impl ClaudeClient {
             }
             ledger.record(id.clone());
         }
-        // Wake any active receive_response() waiting between turns before the
-        // peer can receive this prompt and emit its init frame.
+        // Wake any active receive_response() or query() waiting between turns
+        // before the peer can receive this prompt and emit its init frame.
         self.0.response_notify.notify_waiters();
         if let Err(err) = self.0.control.send_user(message).await {
             self.ledger().unrecord(&id);
+            self.0.response_notify.notify_waiters();
             return Err(err);
         }
         Ok(())
@@ -253,7 +254,11 @@ impl ClaudeClient {
         self.recv_observed(&mut inbox, wait).await
     }
 
-    async fn next_observed_with_timeout(&self, wait: Wait) -> Result<Option<ObservedOutput>> {
+    async fn next_observed_until(
+        &self,
+        wait: Wait,
+        until: Option<Instant>,
+    ) -> Result<Option<ObservedOutput>> {
         let read = async {
             match self.next_observed(wait).await {
                 Some(Ok(item)) => Ok(Some(item)),
@@ -261,9 +266,14 @@ impl ClaudeClient {
                 None => Ok(None),
             }
         };
-        match self.0.idle_timeout {
-            Some(timeout) => deadline("receive_response", timeout, read).await,
-            None => read.await,
+        match (until, self.0.idle_timeout) {
+            (Some(until), Some(duration)) => timeout_at(until, read)
+                .await
+                .map_err(|_| Error::Timeout {
+                    operation: "receive_response",
+                    duration,
+                })?,
+            _ => read.await,
         }
     }
 
@@ -849,23 +859,16 @@ impl Query {
                 || self.session_state == Some(SessionStateKind::Idle))
     }
 
-    async fn read_next(
-        client: &ClaudeClient,
-        wait: Wait,
-        with_timeout: bool,
-    ) -> Result<Option<ObservedOutput>> {
-        if with_timeout {
-            client.next_observed_with_timeout(wait).await
-        } else {
-            match client.next_observed(wait).await {
-                Some(Ok(item)) => Ok(Some(item)),
-                Some(Err(err)) => Err(err),
-                None => Ok(None),
-            }
+    fn arm_idle_deadline(&self, deadline: &mut Option<Instant>) {
+        if deadline.is_none()
+            && let Some(timeout) = self.client.0.idle_timeout
+        {
+            *deadline = Instant::now().checked_add(timeout);
         }
     }
 
     async fn next(&mut self) -> Result<Option<Message>> {
+        let mut idle_deadline = None;
         loop {
             if self.closing {
                 // EOF can still flush mirror diagnostics or a final CLI error.
@@ -873,42 +876,77 @@ impl Query {
             }
             let wait = self.effective_wait();
 
-            let expecting = self.expecting_output();
-            let item = if let Some(input) = &mut self.input {
-                let can_send = self.client.unanswered_prompts() < MAX_PENDING_PROMPTS;
-                tokio::select! {
-                    item = input.next(), if can_send => {
-                        match item {
-                            Some(item) => self.send(item?).await?,
-                            None => {
-                                self.input = None;
-                                if !self.started {
-                                    if self.cli_has_run_under_way(wait).await {
-                                        self.waits_without_prompt = true;
-                                    } else {
-                                        self.client.control().transport.begin_close();
-                                        self.closing = true;
-                                    }
-                                } else if self.can_close() {
-                                    self.client.control().transport.begin_close();
-                                    self.closing = true;
-                                }
+            let item = if self.input.is_some() {
+                enum Step {
+                    Notify,
+                    Send(Result<UserMessage>),
+                    InputClosed,
+                    Item(Box<ObservedOutput>),
+                    Eof,
+                }
+                let step = {
+                    let notified = self.client.0.response_notify.notified();
+                    tokio::pin!(notified);
+                    // Register before inspecting the ledger so a concurrent
+                    // send_message() or interrupt() cannot slip past without waking us.
+                    notified.as_mut().enable();
+
+                    if self.expecting_output() {
+                        self.arm_idle_deadline(&mut idle_deadline);
+                    } else {
+                        idle_deadline = None;
+                    }
+                    let can_send = self.client.unanswered_prompts() < MAX_PENDING_PROMPTS
+                        && idle_deadline.is_none_or(|until| Instant::now() < until);
+                    let input = self.input.as_mut().expect("checked input");
+                    let client = &self.client;
+                    tokio::select! {
+                        _ = &mut notified => Step::Notify,
+                        item = input.next(), if can_send => match item {
+                            Some(item) => Step::Send(item),
+                            None => Step::InputClosed,
+                        },
+                        received = client.next_observed_until(wait, idle_deadline) => match received? {
+                            Some(item) => Step::Item(Box::new(item)),
+                            None => Step::Eof,
+                        },
+                    }
+                };
+                match step {
+                    Step::Notify => continue,
+                    Step::Send(item) => {
+                        self.send(item?).await?;
+                        continue;
+                    }
+                    Step::InputClosed => {
+                        self.input = None;
+                        if !self.started {
+                            if self.cli_has_run_under_way(wait).await {
+                                self.waits_without_prompt = true;
+                            } else {
+                                self.client.control().transport.begin_close();
+                                self.closing = true;
                             }
+                        } else if self.can_close() {
+                            self.client.control().transport.begin_close();
+                            self.closing = true;
                         }
                         continue;
                     }
-                    received = Self::read_next(&self.client, wait, expecting) => match received? {
-                        Some(item) => item,
-                        None => {
-                            if expecting {
-                                return Err(Error::MissingResult);
-                            }
-                            return Ok(None);
+                    Step::Item(item) => {
+                        idle_deadline = None;
+                        *item
+                    }
+                    Step::Eof => {
+                        if self.expecting_output() {
+                            return Err(Error::MissingResult);
                         }
-                    },
+                        return Ok(None);
+                    }
                 }
             } else {
-                let read = Self::read_next(&self.client, wait, true);
+                self.arm_idle_deadline(&mut idle_deadline);
+                let read = self.client.next_observed_until(wait, idle_deadline);
                 let next = if self.client.unanswered_prompts() == 0 {
                     let Some(next) = self
                         .clock
@@ -926,7 +964,10 @@ impl Query {
                     read.await?
                 };
                 match next {
-                    Some(item) => item,
+                    Some(item) => {
+                        idle_deadline = None;
+                        item
+                    }
                     None => {
                         if self.client.unanswered_prompts() == 0
                             && !self.turn_open

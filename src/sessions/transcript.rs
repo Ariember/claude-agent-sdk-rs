@@ -112,6 +112,7 @@ struct InfoBuilder {
     git_branch: Option<String>,
     first_prompt: Option<String>,
     command: Option<String>,
+    media_fallback: Option<String>,
     custom_title: Option<String>,
     ai_title: Option<String>,
     summary_hint: Option<String>,
@@ -160,6 +161,7 @@ impl InfoBuilder {
             git_branch: opt_str("git_branch")?,
             first_prompt: opt_str("first_prompt")?,
             command: opt_str("command_fallback")?,
+            media_fallback: opt_str("media_fallback")?,
             custom_title: opt_str("custom_title")?,
             // Older Rust sidecars combined AI titles and summary hints.
             ai_title: opt_str("ai_title")?.or(opt_str("auto_title")?),
@@ -183,12 +185,18 @@ impl InfoBuilder {
         if let Some(v) = self.git_branch {
             map.insert("git_branch".into(), Value::String(v));
         }
+        let has_prompt = self.first_prompt.is_some() || self.command.is_some();
         if let Some(v) = self.first_prompt {
             map.insert("first_prompt".into(), Value::String(v));
             map.insert("first_prompt_locked".into(), Value::Bool(true));
         }
         if let Some(v) = self.command {
             map.insert("command_fallback".into(), Value::String(v));
+        }
+        if !has_prompt
+            && let Some(v) = self.media_fallback
+        {
+            map.insert("media_fallback".into(), Value::String(v));
         }
         if let Some(v) = self.custom_title {
             map.insert("custom_title".into(), Value::String(v));
@@ -248,27 +256,128 @@ impl InfoBuilder {
                 if self.first_prompt.is_none()
                     && conversation(row, ChainMode::Main)
                     && row["isCompactSummary"] != true
-                    && row.get("toolUseResult").is_none()
+                    && row["toolUseResult"].is_null()
                     && !has_tool_result_block(&row["message"]) =>
             {
-                for text in message_texts(&row["message"]).map(str::trim) {
-                    if let Some(command_name) = text
-                        .strip_prefix("<command-name>")
-                        .and_then(|s| s.split_once("</command-name>"))
-                        .map(|(name, _)| name)
-                        && self.command.is_none()
-                    {
-                        self.command = Some(truncate_prompt(command_name));
-                    }
-                    if !text.is_empty() && !is_skipped_first_prompt(text) {
-                        self.first_prompt = Some(truncate_prompt(text));
-                        break;
-                    }
+                self.observe_prompt(&row["message"]["content"], row["origin"]["kind"] == "human");
+            }
+            Some("attachment")
+                if self.first_prompt.is_none() && conversation(row, ChainMode::Main) =>
+            {
+                if let Some(prompt) = queued_prompt(row)
+                    && !content_has_tool_result(prompt)
+                {
+                    self.observe_prompt(prompt, row["attachment"]["origin"]["kind"] == "human");
                 }
             }
             _ => {}
         }
         Ok(parsed_ts)
+    }
+
+    fn observe_gap(&mut self, row: &Value) -> Result<()> {
+        if !row.is_object() {
+            return Err(Error::Protocol("invalid stored transcript entry"));
+        }
+        if self.cwd.is_none() {
+            self.cwd = field(row, "cwd");
+        }
+        if self.created_at.is_none() {
+            self.created_at = timestamp_millis(row);
+        }
+        match row["type"].as_str() {
+            Some("user")
+                if self.first_prompt.is_none()
+                    && conversation(row, ChainMode::Main)
+                    && row["isCompactSummary"] != true
+                    && row["toolUseResult"].is_null()
+                    && !has_tool_result_block(&row["message"]) =>
+            {
+                self.observe_prompt(&row["message"]["content"], row["origin"]["kind"] == "human");
+            }
+            Some("attachment")
+                if self.first_prompt.is_none() && conversation(row, ChainMode::Main) =>
+            {
+                if let Some(prompt) = queued_prompt(row)
+                    && !content_has_tool_result(prompt)
+                {
+                    self.observe_prompt(prompt, row["attachment"]["origin"]["kind"] == "human");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn observe_prompt(&mut self, content: &Value, human_origin: bool) {
+        if self.first_prompt.is_some() {
+            return;
+        }
+        let mut command_message = None;
+        let mut human_fallback = None;
+        for text in content_texts(content).map(str::trim) {
+            if text.is_empty() {
+                continue;
+            }
+            let cleaned = strip_leading_harness_tags(text);
+            if !cleaned.is_empty() {
+                self.first_prompt = Some(truncate_prompt(cleaned));
+                return;
+            }
+            if self.command.is_none()
+                && let Some(command_name) = extract_command_name(text)
+            {
+                self.command = Some(command_name);
+            }
+            if self.command.is_none()
+                && command_message.is_none()
+                && let Some(message) = extract_command_message(text)
+            {
+                command_message = Some(message);
+            }
+            if human_origin
+                && human_fallback.is_none()
+                && !is_non_prompt_human_wrapper(text)
+            {
+                human_fallback = Some(text);
+            }
+        }
+        if self.command.is_none()
+            && let Some(message) = command_message
+        {
+            self.command = Some(message);
+        }
+        if let Some(text) = human_fallback {
+            self.first_prompt = Some(truncate_prompt(text));
+            return;
+        }
+        if self.media_fallback.is_none()
+            && let Some(blocks) = content.as_array()
+        {
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("image") => {
+                        self.media_fallback = Some("[image]".into());
+                        break;
+                    }
+                    Some("document") => {
+                        self.media_fallback = Some("[document]".into());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn has_summary(&self) -> bool {
+        self.custom_title.is_some()
+            || self.ai_title.is_some()
+            || self.last_prompt.is_some()
+            || self.summary_hint.is_some()
+            || self.first_prompt.is_some()
+            || self.command.is_some()
+            || self.media_fallback.is_some()
     }
 
     fn observe_serialized(&mut self, row: &Value) -> Result<()> {
@@ -294,6 +403,7 @@ impl InfoBuilder {
             .or(self.last_prompt)
             .or(self.summary_hint)
             .or_else(|| first_prompt.clone())
+            .or(self.media_fallback)
         else {
             return Ok(ExtractedMetadata { info: None, cwd });
         };
@@ -413,9 +523,9 @@ fn is_new_prompt(row: &Value) -> bool {
         ]
         .iter()
         .any(|key| row[*key] == true)
-        && row.get("toolUseResult").is_none()
-        && row.get("wakeupSource").is_none()
-        && row.get("scheduledTaskId").is_none()
+        && row["toolUseResult"].is_null()
+        && row["wakeupSource"].is_null()
+        && row["scheduledTaskId"].is_null()
     {
         (&row["message"]["content"], &row["origin"])
     } else {
@@ -459,6 +569,22 @@ pub(super) fn info(
         local.observe(&row, builder.observe(&row)?);
         Ok(())
     })?;
+    if !builder.sidechain
+        && !builder.has_summary()
+        && let Some(gap) = local.gap.as_ref()
+    {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(gap.start))?;
+        let reader = BufReader::new(file.take(gap.len));
+        for (i, line) in reader.lines().enumerate() {
+            if let Some((row, _)) = parse_entry(&line?, gap.lines_read + i + 1, false)? {
+                builder.observe_gap(&row)?;
+                if builder.first_prompt.is_some() && builder.cwd.is_some() {
+                    break;
+                }
+            }
+        }
+    }
     let metadata = builder.finish(id, meta.len(), |_| {
         let last_modified = meta
             .modified()?
@@ -541,7 +667,10 @@ pub(super) fn message_text(message: &Value) -> Option<&str> {
 }
 
 fn message_texts(message: &Value) -> impl DoubleEndedIterator<Item = &str> {
-    let content = &message["content"];
+    content_texts(&message["content"])
+}
+
+fn content_texts(content: &Value) -> impl DoubleEndedIterator<Item = &str> {
     content.as_str().into_iter().chain(
         content
             .as_array()
@@ -553,33 +682,128 @@ fn message_texts(message: &Value) -> impl DoubleEndedIterator<Item = &str> {
 }
 
 fn has_tool_result_block(message: &Value) -> bool {
-    message["content"].as_array().is_some_and(|blocks| {
+    content_has_tool_result(&message["content"])
+}
+
+fn content_has_tool_result(content: &Value) -> bool {
+    content.as_array().is_some_and(|blocks| {
         blocks
             .iter()
             .any(|block| block["type"].as_str() == Some("tool_result"))
     })
 }
 
-fn is_skipped_first_prompt(trimmed: &str) -> bool {
-    if trimmed.starts_with("[Request interrupted by user") {
-        return true;
-    }
+fn leading_xml_tag(trimmed: &str) -> Option<(&str, usize)> {
     let bytes = trimmed.as_bytes();
-    if bytes.first() == Some(&b'<') && bytes.get(1).is_some_and(u8::is_ascii_lowercase) {
-        let mut i = 2;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-        {
-            i += 1;
+    if bytes.first() != Some(&b'<') || !bytes.get(1).is_some_and(u8::is_ascii_lowercase) {
+        return None;
+    }
+    let mut i = 2;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+    {
+        i += 1;
+    }
+    bytes
+        .get(i)
+        .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+        .then_some((&trimmed[1..i], i))
+}
+
+fn is_harness_tag(tag: &str) -> bool {
+    tag.starts_with("ide_")
+        || matches!(
+            tag,
+            "local-command-caveat"
+                | "local-command-stdout"
+                | "local-command-stderr"
+                | "command-name"
+                | "command-message"
+                | "command-args"
+                | "bash-input"
+                | "bash-stdout"
+                | "bash-stderr"
+                | "system-reminder"
+                | "task-notification"
+                | "teammate-message"
+                | "user-prompt-submit-hook"
+                | "fast_mode_info"
+                | "tick"
+                | "channel"
+        )
+}
+
+fn is_non_prompt_human_wrapper(trimmed: &str) -> bool {
+    leading_xml_tag(trimmed).is_some_and(|(tag, _)| {
+        tag.starts_with("ide_")
+            || matches!(
+                tag,
+                "local-command-caveat"
+                    | "local-command-stdout"
+                    | "local-command-stderr"
+                    | "command-name"
+                    | "command-message"
+                    | "command-args"
+                    | "bash-input"
+                    | "bash-stdout"
+                    | "bash-stderr"
+            )
+    })
+}
+
+fn strip_leading_harness_tags(mut text: &str) -> &str {
+    loop {
+        text = text.trim();
+        if text.starts_with("[Request interrupted by user") {
+            return "";
         }
-        if bytes
-            .get(i)
-            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
-        {
-            return true;
+        let Some((tag, end_name)) = leading_xml_tag(text) else {
+            return text;
+        };
+        if !is_harness_tag(tag) {
+            return text;
+        }
+        let Some(open_end) = text[end_name..].find('>') else {
+            return "";
+        };
+        let body_start = end_name + open_end + 1;
+        let close = format!("</{tag}>");
+        let Some(close_pos) = text[body_start..].find(&close) else {
+            return "";
+        };
+        text = &text[body_start + close_pos + close.len()..];
+    }
+}
+
+fn extract_command_name(text: &str) -> Option<String> {
+    if let Some((_, rest)) = text.split_once("<command-name>")
+        && let Some((name, _)) = rest.split_once("</command-name>")
+    {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(truncate_prompt(name));
         }
     }
-    false
+    if let Some((_, rest)) = text.split_once("<bash-input>")
+        && let Some((cmd, _)) = rest.split_once("</bash-input>")
+    {
+        let cmd = cmd.trim();
+        if !cmd.is_empty() {
+            return Some(truncate_prompt(&format!("!{cmd}")));
+        }
+    }
+    None
+}
+
+fn extract_command_message(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once("<command-message>")?;
+    let (message, _) = rest.split_once("</command-message>")?;
+    let message = message.trim();
+    (!message.is_empty()).then(|| truncate_prompt(message))
+}
+
+fn is_skipped_first_prompt(trimmed: &str) -> bool {
+    strip_leading_harness_tags(trimmed).is_empty()
 }
 
 fn truncate_prompt(text: &str) -> String {
@@ -1008,15 +1232,23 @@ fn active_path(
 fn relink_fork(
     entries: &mut [Value],
     positions: &HashMap<String, usize>,
+    selected: &HashSet<usize>,
     order: &[usize],
 ) -> Result<()> {
-    // Contract UI-only and hidden links without turning siblings into
-    // each other's parents. Preserve disconnected roots across compaction.
+    // Contract UI-only, hidden, and unselected intermediate links without
+    // turning siblings into each other's parents. Preserve disconnected roots
+    // across compaction.
     for &index in order {
+        if entries[index]["type"] == "content-replacement" {
+            continue;
+        }
         let mut parent = lookup(positions, &entries[index]["parentUuid"]);
         let mut remaining = entries.len();
         while let Some(p) = parent {
-            if in_main_session(&entries[p]) && entries[p]["type"] != "progress" {
+            if selected.contains(&p)
+                && in_main_session(&entries[p])
+                && entries[p]["type"] != "progress"
+            {
                 break;
             }
             if remaining == 0 {
@@ -1131,7 +1363,7 @@ fn build_chain(
         order.splice(at..at, kept);
     }
     if mode == ChainMode::Fork {
-        relink_fork(&mut entries, &positions, &order)?;
+        relink_fork(&mut entries, &positions, &selected, &order)?;
         // Selecting the logical path must not reorder the underlying log,
         // including sibling calls written before their assistant parent.
         if let Some(physical) = physical {
@@ -1182,20 +1414,15 @@ fn build_chain(
     Ok(chain)
 }
 
-// Order parallel calls by emission time for display only. The file order of
-// unrelated messages, undated calls and equal timestamps remains unchanged.
+// Order parallel response entries by emission time for display only. The file
+// order of unrelated messages, undated entries and equal timestamps remains unchanged.
 fn order_parallel_calls(entries: &[Value], order: &mut [usize]) {
     let mut calls = HashMap::<_, Vec<_>>::new();
     for (slot, &index) in order.iter().enumerate() {
         let row = &entries[index];
         if row["type"] == "assistant"
-            && let Some(id) = row["message"]["id"].as_str()
-            && row["message"]["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
-            && let Some(time) = row["timestamp"]
-                .as_u64()
-                .or_else(|| row["timestamp"].as_str().and_then(parse_iso8601_millis))
+            && let Some(id) = row["message"]["id"].as_str().filter(|id| !id.is_empty())
+            && let Some(time) = timestamp_millis(row)
         {
             calls.entry(id).or_default().push((slot, time));
         }
@@ -1213,7 +1440,9 @@ fn order_parallel_calls(entries: &[Value], order: &mut [usize]) {
 }
 
 // The CLI can store multiple assistant entries with the same API message ID,
-// followed by sibling tool results. Only recover results from the selected calls.
+// followed by sibling tool results. Retain all visible entries from the
+// selected API response (including text or thinking between parallel tool
+// calls) and recover results only from the selected calls.
 fn add_parallel_tools(
     entries: &mut [Value],
     positions: &HashMap<String, usize>,
@@ -1225,32 +1454,58 @@ fn add_parallel_tools(
         .filter_map(|&i| {
             let row = entries.get(i)?;
             if row["type"] == "assistant" && conversation(row, mode) {
-                row["message"]["id"].as_str()
+                row["message"]["id"].as_str().filter(|id| !id.is_empty())
             } else {
                 None
             }
         })
         .collect();
     let mut tools = HashMap::new();
+    let mut added_assistants = Vec::new();
     for (i, row) in entries.iter().enumerate() {
         if !conversation(row, mode) || row["type"] != "assistant" {
             continue;
         }
         let msg = &row["message"];
-        if !selected.contains(&i)
-            && !msg["id"]
+        if !selected.contains(&i) {
+            if !msg["id"]
                 .as_str()
+                .filter(|id| !id.is_empty())
                 .is_some_and(|id| assistant_ids.contains(id))
-        {
-            continue;
+            {
+                continue;
+            }
+            selected.insert(i);
+            added_assistants.push(i);
         }
         for block in msg["content"].as_array().into_iter().flatten() {
             if block["type"] == "tool_use"
                 && let Some(id) = block["id"].as_str()
             {
-                selected.insert(i);
                 tools.insert(id.to_owned(), (i, None));
             }
+        }
+    }
+    // Also retain any visible assistant entries (even without message.id) on
+    // the parentUuid chain linking a recovered parallel entry back to selected.
+    for start in added_assistants {
+        let mut path = Vec::new();
+        let mut cursor = lookup(positions, &entries[start]["parentUuid"]);
+        let mut remaining = entries.len();
+        while let Some(p) = cursor.filter(|&p| p < entries.len()) {
+            if selected.contains(&p) {
+                selected.extend(path);
+                break;
+            }
+            if entries[p]["type"] != "assistant" || !conversation(&entries[p], mode) {
+                break;
+            }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            path.push(p);
+            cursor = lookup(positions, &entries[p]["parentUuid"]);
         }
     }
     // A result on the parent chain wins even if a stale result for the
@@ -1283,7 +1538,9 @@ fn add_parallel_tools(
                 && preferred.is_none()
                 && (parent == *owner
                     || (entries[parent]["type"] == "assistant"
-                        && entries[*owner]["message"]["id"].is_string()
+                        && entries[*owner]["message"]["id"]
+                            .as_str()
+                            .is_some_and(|mid| !mid.is_empty())
                         && entries[parent]["message"]["id"] == entries[*owner]["message"]["id"]))
             {
                 *preferred = Some(i);
@@ -1302,17 +1559,36 @@ fn add_parallel_tools(
                 .and_then(Value::as_array_mut)
         {
             // A sibling row can answer several calls, including ones already
-            // answered on the selected branch. Only recover missing blocks.
-            blocks.retain(|block| {
-                block["type"] == "tool_result"
-                    && block["tool_use_id"].as_str().is_some_and(|id| {
+            // answered on the selected branch. Only recover missing blocks;
+            // keep companion blocks (such as text) when no duplicate tool
+            // result had to be stripped from this row.
+            let mut recovered = false;
+            let mut dropped_tool_result = false;
+            let mut keep = Vec::with_capacity(blocks.len());
+            for block in blocks.iter() {
+                if block["type"] == "tool_result" {
+                    let take = block["tool_use_id"].as_str().is_some_and(|id| {
                         tools
                             .get(id)
                             .is_some_and(|(_, preferred)| preferred.is_none_or(|p| p == i))
                             && tools.remove(id).is_some()
-                    })
-            });
-            if !blocks.is_empty() {
+                    });
+                    if take {
+                        recovered = true;
+                    } else {
+                        dropped_tool_result = true;
+                    }
+                    keep.push(take);
+                } else {
+                    keep.push(true);
+                }
+            }
+            if recovered {
+                let mut iter = keep.into_iter();
+                blocks.retain(|block| {
+                    let take = iter.next().unwrap_or(false);
+                    take && (!dropped_tool_result || block["type"] == "tool_result")
+                });
                 selected.insert(i);
             }
         }

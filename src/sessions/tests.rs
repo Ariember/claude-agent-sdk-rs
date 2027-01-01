@@ -3264,3 +3264,376 @@ async fn external_list_sessions_uses_summaries_gap_fill_and_lazy_fallback() {
     );
     assert_eq!(fallback.loads.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn parallel_tool_intervening_text_survives_history_and_fork() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let store = SessionStore::new(tmp.path());
+    let project = store.projects_dir().join("parallel-text");
+    let backend = Arc::new(InMemorySessionStore::new());
+    let remote = ExternalSessionManager::new(backend.clone());
+    let key = SessionKey::new(tmp.path(), SID_A).unwrap();
+
+    let call = |id, parent, tool, second| {
+        json!({
+            "type": "assistant", "uuid": id, "parentUuid": parent, "sessionId": SID_A,
+            "timestamp": format!("2026-03-15T10:00:0{second}.000Z"),
+            "message": {
+                "role": "assistant", "id": "shared",
+                "content": [{"type": "tool_use", "id": tool, "name": "demo", "input": {}}]
+            }
+        })
+    };
+    let mid_text = |id, parent, text, second| {
+        json!({
+            "type": "assistant", "uuid": id, "parentUuid": parent, "sessionId": SID_A,
+            "timestamp": format!("2026-03-15T10:00:0{second}.000Z"),
+            "message": {
+                "role": "assistant", "id": "shared",
+                "content": [{"type": "text", "text": text}]
+            }
+        })
+    };
+    let id_a = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    let id_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+    let id_c = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3";
+
+    // Case 1: Chained assistant blocks with text between parallel tool calls,
+    // where the active branch continues from tool1's result rather than tool2's.
+    // Also includes out-of-order emission time and companion text on a sibling tool_result.
+    let rows_chained = [
+        user_entry(MSG_1, None, SID_A, "run two tools"),
+        call(MSG_2, MSG_1, "tool1", 1),
+        call(MSG_4, MSG_3, "tool2", 3),
+        mid_text(MSG_3, MSG_2, "checking second target", 2),
+        json!({
+            "type": "user", "uuid": MSG_5, "parentUuid": MSG_2, "sessionId": SID_A,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tool1", "content": "r1"}]}
+        }),
+        json!({
+            "type": "user", "uuid": MSG_6, "parentUuid": MSG_4, "sessionId": SID_A,
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tool2", "content": "r2"},
+                {"type": "text", "text": "companion note"}
+            ]}
+        }),
+        assistant_entry(id_a, Some(MSG_5), SID_A, "done"),
+    ];
+    write_jsonl(&project, SID_A, &rows_chained);
+    backend.append(&key, &rows_chained).await.unwrap();
+
+    let local_fork = store
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .unwrap();
+    let remote_fork = remote
+        .fork_session(SID_A, ForkSessionOptions::default())
+        .await
+        .unwrap();
+
+    for messages in [
+        store
+            .get_session_messages(SID_A, SessionQuery::default())
+            .unwrap(),
+        store
+            .get_session_messages(&local_fork.session_id, SessionQuery::default())
+            .unwrap(),
+        remote
+            .get_session_messages(SID_A, SessionQuery::default())
+            .await
+            .unwrap(),
+        remote
+            .get_session_messages(&remote_fork.session_id, SessionQuery::default())
+            .await
+            .unwrap(),
+    ] {
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[1].message["content"][0]["id"], "tool1");
+        assert_eq!(messages[2].text(), Some("checking second target"));
+        assert_eq!(messages[3].message["content"][0]["id"], "tool2");
+        assert_eq!(messages[2].parent_uuid.as_deref(), Some(messages[1].uuid.as_str()));
+        assert_eq!(messages[3].parent_uuid.as_deref(), Some(messages[2].uuid.as_str()));
+        assert_eq!(messages[5].message["content"][0]["tool_use_id"], "tool2");
+        assert_eq!(messages[5].message["content"][1]["text"], "companion note");
+        assert_eq!(messages[6].text(), Some("done"));
+    }
+
+    // Case 2: Sibling assistant blocks (all sharing parentUuid: MSG_1) with text between tools.
+    let rows_siblings = [
+        user_entry(MSG_1, None, SID_B, "run siblings"),
+        call(MSG_2, MSG_1, "t1", 1),
+        mid_text(MSG_3, MSG_1, "between siblings", 2),
+        call(MSG_4, MSG_1, "t2", 3),
+        json!({
+            "type": "user", "uuid": MSG_5, "parentUuid": MSG_2, "sessionId": SID_B,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok1"}]}
+        }),
+        json!({
+            "type": "user", "uuid": MSG_6, "parentUuid": MSG_4, "sessionId": SID_B,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok2"}]}
+        }),
+        assistant_entry(id_b, Some(MSG_6), SID_B, "all done"),
+    ];
+    write_jsonl(&project, SID_B, &rows_siblings);
+    let sib_fork = store
+        .fork_session(SID_B, ForkSessionOptions::default())
+        .unwrap();
+    for id in [SID_B, &sib_fork.session_id] {
+        let messages = store
+            .get_session_messages(id, SessionQuery::default())
+            .unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[1].message["content"][0]["id"], "t1");
+        assert_eq!(messages[2].text(), Some("between siblings"));
+        assert_eq!(messages[3].message["content"][0]["id"], "t2");
+        assert_eq!(messages[2].parent_uuid.as_deref(), Some(messages[0].uuid.as_str()));
+    }
+
+    // Case 3: Intervening assistant text entry without message.id on the parentUuid chain.
+    let rows_no_mid_id = [
+        user_entry(MSG_1, None, SID_C, "run"),
+        call(MSG_2, MSG_1, "t1", 1),
+        assistant_entry(MSG_3, Some(MSG_2), SID_C, "unidentified text"),
+        call(MSG_4, MSG_3, "t2", 3),
+        json!({
+            "type": "user", "uuid": MSG_5, "parentUuid": MSG_2, "sessionId": SID_C,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok1"}]}
+        }),
+        json!({
+            "type": "user", "uuid": MSG_6, "parentUuid": MSG_4, "sessionId": SID_C,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok2"}]}
+        }),
+        assistant_entry(id_c, Some(MSG_5), SID_C, "finished"),
+    ];
+    write_jsonl(&project, SID_C, &rows_no_mid_id);
+    let no_id_fork = store
+        .fork_session(SID_C, ForkSessionOptions::default())
+        .unwrap();
+    for id in [SID_C, &no_id_fork.session_id] {
+        let messages = store
+            .get_session_messages(id, SessionQuery::default())
+            .unwrap();
+        assert_eq!(messages.len(), 7);
+        assert_eq!(messages[2].text(), Some("unidentified text"));
+        assert_eq!(messages[3].parent_uuid.as_deref(), Some(messages[2].uuid.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn special_first_prompts_are_listed_locally_and_externally() {
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("special-prompts");
+    fs::create_dir_all(&repo).unwrap();
+    let norm = normalize_directory(&repo).unwrap();
+    let local = SessionStore::new(tmp.path());
+    let proj = local.projects_dir().join(sanitize_path_str(&norm));
+    let backend = Arc::new(InMemorySessionStore::new());
+    let remote = ExternalSessionManager::new(backend.clone());
+
+    let cases: Vec<(&str, Vec<Value>, Option<&str>, &str)> = vec![
+        // 1. User prompt starting with ordinary HTML/XML tag.
+        (
+            "11111111-1111-4111-8111-111111111201",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": "<div>Fix layout</div>"}
+            })],
+            Some("<div>Fix layout</div>"),
+            "<div>Fix layout</div>",
+        ),
+        // 2. Slash command where <command-message> precedes <command-name>.
+        (
+            "11111111-1111-4111-8111-111111111202",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>src/lib.rs</command-args>"}
+            })],
+            Some("/review"),
+            "/review",
+        ),
+        // 3. Standalone <command-message> without <command-name>.
+        (
+            "11111111-1111-4111-8111-111111111203",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": "<command-message>compact</command-message>"}
+            })],
+            Some("compact"),
+            "compact",
+        ),
+        // 4. Bang command (<bash-input>).
+        (
+            "11111111-1111-4111-8111-111111111204",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": "<bash-input>git status</bash-input>"}
+            })],
+            Some("!git status"),
+            "!git status",
+        ),
+        // 5. Harness tag prefix followed by real prompt in the same text block.
+        (
+            "11111111-1111-4111-8111-111111111205",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": "<ide_opened_file>src/lib.rs</ide_opened_file>\nFix the parser"}
+            })],
+            Some("Fix the parser"),
+            "Fix the parser",
+        ),
+        // 6. Image-only first prompt.
+        (
+            "11111111-1111-4111-8111-111111111206",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}
+            })],
+            None,
+            "[image]",
+        ),
+        // 7. Document-only first prompt.
+        (
+            "11111111-1111-4111-8111-111111111207",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "message": {"role": "user", "content": [{"type": "document", "source": {"type": "text", "data": "spec"}}]}
+            })],
+            None,
+            "[document]",
+        ),
+        // 8. Queued command attachment as first prompt.
+        (
+            "11111111-1111-4111-8111-111111111208",
+            vec![json!({
+                "type": "attachment", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "attachment": {"type": "queued_command", "source_uuid": MSG_2, "prompt": "queued start"}
+            })],
+            Some("queued start"),
+            "queued start",
+        ),
+        // 9. Explicit null toolUseResult on first prompt.
+        (
+            "11111111-1111-4111-8111-111111111209",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "toolUseResult": null,
+                "message": {"role": "user", "content": "null toolUseResult"}
+            })],
+            Some("null toolUseResult"),
+            "null toolUseResult",
+        ),
+        // 10. Human-origin literal harness tag prompt.
+        (
+            "11111111-1111-4111-8111-111111111210",
+            vec![json!({
+                "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": "<system-reminder>why did this appear?</system-reminder>"}
+            })],
+            Some("<system-reminder>why did this appear?</system-reminder>"),
+            "<system-reminder>why did this appear?</system-reminder>",
+        ),
+    ];
+
+    for (sid, rows, _, _) in &cases {
+        write_jsonl(&proj, sid, rows);
+        let key = SessionKey::new(&repo, sid).unwrap();
+        backend.append(&key, rows).await.unwrap();
+    }
+
+    // 11. Large transcript whose first prompt sits in the middle MetadataGap.
+    let gap_sid = "11111111-1111-4111-8111-111111111211";
+    let pad = "p".repeat(4_096);
+    let mut gap_rows = vec![json!({
+        "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+        "message": {"role": "user", "content": "<local-command-caveat>ignore</local-command-caveat>"}
+    })];
+    for i in 0..20 {
+        gap_rows.push(json!({
+            "type": "progress",
+            "uuid": format!("cccccccc-cccc-4ccc-8ccc-{i:012}"),
+            "parentUuid": MSG_1,
+            "data": pad,
+        }));
+    }
+    gap_rows.push(json!({
+        "type": "user", "uuid": MSG_2, "parentUuid": MSG_1, "cwd": norm,
+        "message": {"role": "user", "content": "Prompt in middle gap"}
+    }));
+    for i in 20..40 {
+        gap_rows.push(json!({
+            "type": "progress",
+            "uuid": format!("cccccccc-cccc-4ccc-8ccc-{i:012}"),
+            "parentUuid": MSG_2,
+            "data": pad,
+        }));
+    }
+    let gap_path = write_jsonl(&proj, gap_sid, &gap_rows);
+    assert!(fs::metadata(&gap_path).unwrap().len() > (2 * transcript::METADATA_WINDOW) as u64);
+    backend
+        .append(&SessionKey::new(&repo, gap_sid).unwrap(), &gap_rows)
+        .await
+        .unwrap();
+
+    // Caveat-only stub must still be excluded from listing.
+    let stub_sid = "11111111-1111-4111-8111-111111111299";
+    let stub_rows = vec![json!({
+        "type": "user", "uuid": MSG_1, "parentUuid": null, "cwd": norm,
+        "message": {"role": "user", "content": "<local-command-caveat>only caveat</local-command-caveat>"}
+    })];
+    write_jsonl(&proj, stub_sid, &stub_rows);
+    backend
+        .append(&SessionKey::new(&repo, stub_sid).unwrap(), &stub_rows)
+        .await
+        .unwrap();
+
+    let local_listed = local
+        .list_sessions(SessionQuery::default().directory(&repo))
+        .unwrap();
+    let remote_listed = remote
+        .list_sessions(SessionQuery::default().directory(&repo))
+        .await
+        .unwrap();
+    assert_eq!(local_listed.len(), cases.len() + 1);
+    assert_eq!(remote_listed.len(), cases.len() + 1);
+
+    for (sid, _, expected_prompt, expected_summary) in &cases {
+        for listed in [&local_listed, &remote_listed] {
+            let info = listed
+                .iter()
+                .find(|s| s.session_id == *sid)
+                .unwrap_or_else(|| panic!("missing session {sid}"));
+            assert_eq!(info.first_prompt.as_deref(), *expected_prompt, "sid={sid}");
+            assert_eq!(info.summary, *expected_summary, "sid={sid}");
+        }
+        assert!(local.get_session_info(sid, Some(&repo)).unwrap().is_some());
+        assert!(
+            remote
+                .get_session_info(sid, Some(&repo))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    for listed in [&local_listed, &remote_listed] {
+        let gap_info = listed
+            .iter()
+            .find(|s| s.session_id == gap_sid)
+            .expect("missing gap session");
+        assert_eq!(gap_info.first_prompt.as_deref(), Some("Prompt in middle gap"));
+        assert_eq!(gap_info.summary, "Prompt in middle gap");
+        assert!(listed.iter().all(|s| s.session_id != stub_sid));
+    }
+    assert!(local.get_session_info(stub_sid, Some(&repo)).unwrap().is_none());
+    assert!(
+        remote
+            .get_session_info(stub_sid, Some(&repo))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
