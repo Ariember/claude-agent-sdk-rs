@@ -2,6 +2,11 @@
 
 版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。发布前在本文件整理变更，并保持 Cargo.toml 的版本和 Git 标签一致。
 
+## [0.1.2]
+
+- 修复 `normalize_directory` 在目标目录尚未创建时未规范化已存在祖先路径的问题，避免 macOS 符号链接路径（如 `/var` 与 `/private/var`）及 Windows 8.3 短路径导致项目键不一致。
+- 补充 `Cargo.toml` 的 GitHub 仓库地址，修复测试代码在较新 Rust `stable` 上的 `AtomicUsize::fetch_update` 废弃告警及跨平台测试夹具路径兼容问题。
+
 ## [0.1.1]
 
 - 新增 `client_app` 和 `cargo_client_app!()`，支持校验应用标识。启动本地 CLI 时默认标记 SDK 会话并写入 SDK 版本。`tools` 支持显式选择 `ToolsPreset::ClaudeCode`。
